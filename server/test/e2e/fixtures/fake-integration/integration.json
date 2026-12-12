@@ -1,0 +1,23 @@
+{
+  "protocol": 1,
+  "id": "fakefleet",
+  "name": "Fakefleet",
+  "description": "The tests' fake fleet: jobs, events and refusals scripted through files.",
+  "command": ["bun", "adapter.mjs"],
+  "requiresTool": "fakefleet-cli",
+  "jobId": "j-[1-9][0-9]*",
+  "guide": "guide.md",
+  "send": {
+    "repo": true,
+    "returns": ["result", "commits", "branch", "draft-pr"],
+    "fields": {
+      "needs": { "type": "array", "items": { "type": "string" }, "description": "What the job needs, e.g. [\"android\"]" }
+    }
+  },
+  "ops": ["say", "drop", "reopen", "files"],
+  "blockedCommands": ["\\bfakefleet-cli\\s+(submit|join|wait)\\b"],
+  "report": { "required": true, "guide": "usage.md" },
+  "improvements": { "projectId": "fakefleet-tool", "guide": "drafts.md" },
+  "routineTag": "fakefleet",
+  "poll": { "jobSeconds": 5, "eventsSeconds": 20 }
+}

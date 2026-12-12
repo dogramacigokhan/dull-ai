@@ -1,0 +1,8 @@
+# gitleaks config for scanning the repo (`gitleaks dir`).
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known test fixtures"
+# RFC 6455's sample WebSocket handshake key ("the sample nonce"), used by an e2e case.
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']

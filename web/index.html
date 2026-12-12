@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <!-- --bg of each theme (src/index.css); lib/useAppearance.ts keeps them in step with a forced theme -->
+    <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#08090b" media="(prefers-color-scheme: dark)" />
+    <!-- Home-screen app (iPhone: Share → Add to Home Screen). Status bar "default" = an opaque bar with dark or
+         light text that matches the theme; "black-translucent" always has white text, unreadable on the light theme. -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Dull" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>Dull</title>
+    <script>
+      // Once, after the rename to Dull (2026-11-20): copy the old "routines.*" prefs and drafts to "dull.*" when the
+      // new key is absent (the Dull agent's draft follows its id: draft.routines → draft.dull). Old keys stay.
+      try {
+        Object.keys(localStorage).forEach(function (k) {
+          if (k.indexOf("routines.") !== 0) return;
+          var nk = k === "routines.draft.routines" ? "dull.draft.dull" : "dull." + k.slice(9);
+          if (localStorage.getItem(nk) === null) localStorage.setItem(nk, localStorage.getItem(k));
+        });
+      } catch (e) {}
+      // Apply the saved theme + accent before first paint (same keys as lib/useAppearance.ts).
+      try {
+        var t = JSON.parse(localStorage.getItem("dull.theme") || "null");
+        var a = JSON.parse(localStorage.getItem("dull.accent") || "null");
+        if (t === "light" || t === "dark") {
+          document.documentElement.dataset.theme = t;
+          document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) {
+            m.content = t === "dark" ? "#08090b" : "#f3f4f6";
+          });
+        }
+        if (a === "azure" || a === "orchid") document.documentElement.dataset.accent = a;
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

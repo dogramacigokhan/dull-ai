@@ -1,0 +1,13 @@
+{
+  "protocol": 1,
+  "id": "example",
+  "name": "Example fleet",
+  "description": "A demo integration with no real tool behind it: each job runs on its own for about 30 seconds (open, doing, done) and its result echoes the title. Use it to try integrations or as a template for a real adapter.",
+  "command": ["bun", "adapter.mjs"],
+  "jobId": "ex-[1-9][0-9]*",
+  "guide": "guide.md",
+  "send": { "returns": ["result"] },
+  "ops": ["say", "drop"],
+  "poll": { "jobSeconds": 5, "eventsSeconds": 60 },
+  "disabled": true
+}
