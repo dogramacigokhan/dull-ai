@@ -232,8 +232,16 @@ describe("reply", () => {
     expect(wrong.isError).toBe(true);
     expect(wrong.content[0].text).toContain(`Open: message ${a}, message ${b}`);
 
-    expect((await q.call("reply", { text: "Port 4280.", to: [a] })).content[0].text).toMatch(new RegExp(`Still open: message ${b} `));
-    expect((await q.call("reply", { text: "localhost.", to: [b, a] })).content[0].text).toBe("Sent to the owner.");
+    // a full reply: the result says not to restate it (d-0161), with what is still open
+    expect((await q.call("reply", { text: "Port 4280.", to: [a] })).content[0].text).toMatch(new RegExp(`^Sent to the owner; it's in their chat\\. .* Still open: message ${b} `));
+    // endTurn (d-0161): Claude Code ends the turn after it (_meta); an error never carries it
+    const last = await q.call("reply", { text: "localhost.", to: [b, a], endTurn: true });
+    expect(last).toMatchObject({ content: [{ text: "Sent to the owner; it's in their chat. Your turn ends now." }], _meta: { "claude/endTurn": true } });
+    for (const bad of [{ text: " ", endTurn: true }, { text: "Hm.", to: [9999], endTurn: true }]) {
+      const r = await q.call("reply", bad);
+      expect(r.isError).toBe(true);
+      expect(r).not.toHaveProperty("_meta");
+    }
     expect(t.unanswered).toBeUndefined();
     expect(t.lastText).toBe("localhost.");
     const replies = readEvents(t.id).flatMap((e) => (e.event.kind === "text" && e.event.reply ? [[e.event.text, e.event.reply]] : []));
@@ -298,6 +306,18 @@ describe("the turn-end gate: an owner message the agent took in and left unanswe
     const back = (await sentTo(q, 3))[2];
     expect(back).toMatch(SENT_BACK);
     expect(back).toContain(`to: [${rowOf(t, "Which port?").seq}, ${rowOf(t, "And the host?").seq}]`);
+  });
+
+  it("a turn whose model never ran (num_turns 0) didn't answer it: the next turn's end sends it back (d-0161)", async () => {
+    const t = asleep();
+    message(t.id, "Which port?");
+    const q = lastSession();
+    await sentTo(q);
+    q.emit({ ...result([q.uuids[0]]), num_turns: 0 }); // e.g. the resumed CLI's turn for a closed session's notification
+    await vi.waitFor(() => expect(readEvents(t.id).some((e) => e.event.kind === "result")).toBe(true));
+    expect(q.sent).toHaveLength(1);
+    q.emit(result()); // the turn that ran: it echoes nothing, and still takes the held message
+    expect((await sentTo(q, 2))[1]).toMatch(SENT_BACK);
   });
 
   it("a partial reply waits while background work holds the end, not after it", async () => {

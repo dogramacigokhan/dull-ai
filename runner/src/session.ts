@@ -75,7 +75,8 @@ export class Session {
       canUseTool: this.canUseTool,
       hooks,
       // CLAUDE_CODE_ARTIFACT: the CLI withholds the Artifact tool from SDK sessions unless it is set ("sdk_default_off");
-      // relayedEnv: the server's auto-compaction threshold (CLAUDE_AUTOCOMPACT_PCT_OVERRIDE), for the agent and its sub-agents
+      // relayedEnv: the server's auto-compaction threshold (CLAUDE_AUTOCOMPACT_PCT_OVERRIDE), for the agent and its sub-agents,
+      // and the silent-turn reminder's text (CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT)
       env: {
         ...scrubEnv(process.env, this.link.guard), ...relayedEnv(o.limits?.env), CLAUDE_AGENT_SDK_CLIENT_APP: `dull-runner/${VERSION}`, CLAUDE_CODE_ARTIFACT: "1",
       },

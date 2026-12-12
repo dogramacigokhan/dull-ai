@@ -114,6 +114,26 @@ export function answered<T extends { uuid: string; queued?: boolean }>(sent: T[]
   return [sent.filter((s) => ids.includes(s.uuid)), sent.filter((s) => !ids.includes(s.uuid))];
 }
 
+/**
+ * answered for a coordinator's result (d-0161). A successful one whose model never ran (num_turns 0: e.g. a resumed CLI
+ * ending a turn for a closed session's background-task notification) can't have answered the owner: the inputs it took
+ * that carry owner messages (seqs) stay in rest, marked echoed (and not queued: the CLI has them), for the turn that runs
+ * next; housekeeping ones are taken. Any other result takes every echoed one too, whether it echoes them again or not.
+ * Marks the inputs in place (Live.inputs' own). Returns [took, rest], each in push order.
+ */
+export function resultTook<T extends { uuid: string; queued?: boolean; seqs?: number[]; echoed?: boolean }>(
+  sent: T[], r: { subtype: string; num_turns: number; user_message_uuid?: string; user_message_uuids?: string[] },
+): [T[], T[]] {
+  const [took] = answered(sent, r);
+  if (r.subtype === "success" && r.num_turns === 0) {
+    const held = took.filter((x) => x.seqs?.length);
+    for (const x of held) { x.echoed = true; x.queued = false; }
+    return [took.filter((x) => !held.includes(x)), sent.filter((x) => !took.includes(x) || held.includes(x))];
+  }
+  const all = sent.filter((x) => took.includes(x) || x.echoed);
+  return [all, sent.filter((x) => !all.includes(x))];
+}
+
 // ---------- store ----------
 function save(runs: ReviewRun[]) {
   db.reviewRuns = runs;

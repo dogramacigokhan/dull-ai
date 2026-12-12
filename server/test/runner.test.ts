@@ -35,8 +35,9 @@ describe("pickOptions", () => {
 });
 
 describe("context limits (open's options.limits)", () => {
-  it("relayedEnv: only the auto-compaction key, string values", () => {
-    expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", PATH: "/evil", NODE_OPTIONS: "--inspect" })).toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45" });
+  it("relayedEnv: only the auto-compaction and silent-turn reminder keys, string values", () => {
+    expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi.", PATH: "/evil", NODE_OPTIONS: "--inspect" }))
+      .toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi." });
     expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: 45 })).toEqual({});
     expect(relayedEnv(null)).toEqual({});
   });

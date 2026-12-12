@@ -30,8 +30,9 @@ separate standard macOS user; the owner replaced that on 2026-11-14: the runner 
   owner's login-shell env, scrubbed by the guard's `scrubEnv` + `CLAUDE_AGENT_SDK_CLIENT_APP`) and always installs its
   **own** guard hook (§5).
 - **Context limits** (runner 0.10.0+, `LIMITS_MIN_RUNNER`; d-0129): `open`'s `options.limits` carries the auto-compaction
-  key (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, the only one in `RELAYED_ENV_KEYS`; both sides filter) and the names of the hook
-  events to relay (SubagentStart, PostToolUse, SessionStart; never PreToolUse). The runner adds the key to the agent's
+  key (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`) and the silent-turn reminder's text (`CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT`,
+  d-0161; an older runner drops it): the only `RELAYED_ENV_KEYS`, both sides filter. Also the names of the hook events to
+  relay (SubagentStart, PostToolUse, SessionStart; never PreToolUse). The runner adds the keys to the agent's
   env and registers a relay per event: a call from inside a sub-agent goes to the server as `hook`, and the server's own
   `subAgentHooks` answer it (`hook_result`: the notes rule, the soft asks and their rows, the note after a compaction,
   the migration ask). The coordinator's own calls get `{}` on the machine. No answer within `HOOK_RELAY_MS` (10 s), an

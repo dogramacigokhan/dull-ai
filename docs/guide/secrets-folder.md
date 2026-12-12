@@ -18,7 +18,7 @@ Dull keeps two folders. The **data folder** holds your projects, routines and ta
 
 ## Keep it safe
 - **Never commit it, copy it into a project or share it.** Anyone with these files can sign in to your Dull.
-- Keep it under a folder named `creds` (like the default). Dull's agents are kept out of the secrets folder wherever it is; a folder named `creds` is also kept out of your other Claude Code sessions on the computer once you add the credentials guard (`scripts/creds-guard.mjs`, a check Claude Code runs before each tool use) as a global hook: the README's "Credentials guard" section says how, and Tools shows whether it's installed. It catches mistakes; it is not a sandbox.
+- Keep it under a folder named `creds` (like the default). Dull's agents are kept out of the secrets folder wherever it is; a folder named `creds` is also kept out of your other Claude Code sessions on the computer once you add the credentials guard (`scripts/creds-guard.mjs`, a check Claude Code runs before each tool use) as a global hook (the "Credentials guard" section of `docs/MAC-SERVER.md` says how; it works the same on Windows and Linux), and Tools shows whether it's installed. It catches mistakes; it is not a sandbox.
 - Two Dull servers on one computer need two secrets folders, e.g. `~/creds/dull` and `~/creds/dull-work` (see [Several Dull servers](several-servers.md)).
 
 ## Moving it

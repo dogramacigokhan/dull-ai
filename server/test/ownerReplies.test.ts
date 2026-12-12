@@ -69,7 +69,23 @@ describe("texts", () => {
     const msgs = [{ seq: 42, at: AT, text: "Which\nport?" }];
     expect(replySendBackText(msgs)).toContain(`- message 42 (${hhmm(AT)}): «Which port?»`);
     expect(replySendBackText(msgs)).toContain("to: [42]");
-    expect(replyResult([])).toBe("Sent to the owner.");
-    expect(replyResult(msgs)).toBe(`Sent to the owner. Still open: message 42 (${hhmm(AT)}) «Which port?».`);
+    const text = (r: ReturnType<typeof replyResult>) => r.content[0].text;
+    expect(text(replyResult([], { partial: true, endTurn: false }))).toBe("Sent to the owner.");
+    expect(text(replyResult(msgs, { partial: true, endTurn: false }))).toBe(`Sent to the owner. Still open: message 42 (${hhmm(AT)}) «Which port?».`);
+    // a full reply: the owner has it, so no text restates it (d-0161)
+    expect(text(replyResult([], { partial: false, endTurn: false })))
+      .toMatch(/^Sent to the owner; it's in their chat\. Don't repeat, sum up or point to it in text .* one short line at most\.$/);
+    expect(text(replyResult(msgs, { partial: false, endTurn: false })).endsWith(`at most. Still open: message 42 (${hhmm(AT)}) «Which port?».`)).toBe(true);
+  });
+
+  it("endTurn: the result says the turn ends and carries Claude Code's end-turn _meta; without it, no _meta", () => {
+    const msgs = [{ seq: 42, at: AT, text: "Which port?" }];
+    const full = replyResult([], { partial: false, endTurn: true });
+    expect(full).toEqual({ content: [{ type: "text", text: "Sent to the owner; it's in their chat. Your turn ends now." }], _meta: { "claude/endTurn": true } });
+    const partial = replyResult(msgs, { partial: true, endTurn: true });
+    expect(partial.content[0].text).toBe(`Sent to the owner. Your turn ends now. Still open: message 42 (${hhmm(AT)}) «Which port?».`);
+    expect(partial._meta).toEqual({ "claude/endTurn": true });
+    expect(replyResult([], { partial: false, endTurn: false })).not.toHaveProperty("_meta");
+    expect(replyResult([], { partial: true, endTurn: false })).not.toHaveProperty("_meta");
   });
 });

@@ -99,7 +99,7 @@ import {
   findMachine, isMac, listMachines, machineGate, machineName, onMachineOffline, onMachineOnline, onMachineRemoved, runnerAtLeast, setMachineLimit,
 } from "./machines.ts";
 import { RemoteQuery, type AgentQuery } from "./remoteQuery.ts";
-import { answered } from "./reviewRuns.ts";
+import { resultTook } from "./reviewRuns.ts";
 import { applyLifecycle, cancelInOrder, lifecycleOf, queuedView, sameQueued, settleWithdraw, withdrawnText, withdrawPlan, type OwnerRow } from "./queuedInputs.ts";
 import { offlineAction, offlineNote, offlineRow } from "./offline.ts";
 import { filesWhere, mergeAttachments, taskFilesSection, UPLOADS_DIR, userRow, withAttachments, type UserRow } from "./uploads.ts";
@@ -119,7 +119,7 @@ import { cleanAtTaskEnd, cleanWorktreesTool, leftoverNudgeFor } from "./worktree
 import { PAGE_TOOLS, mcpServersKey, noteMcpServers, seenMcpServers, subAgentMcpDenials } from "./subAgentMcp.ts";
 import {
   coverReply, dropMessage, envelopeSeqs, openMessage, replyGaveUpRow, replyPlan, replyResult, replySendBackText, replySentBackRow,
-  type OpenMessage, type OwnerMsg,
+  SILENT_TURN_REMINDER, type OpenMessage, type OwnerMsg,
 } from "./ownerReplies.ts";
 
 // ---------- push-based prompt stream ----------
@@ -227,8 +227,12 @@ interface Live {
    * user_message_uuids). text null = housekeeping (the opening message, a handover or handoff request): never carried on.
    * A move (land) carries the rest to the next session. owner: the owner's row of a message pushed while a turn ran or
    * others waited; queued: the CLI says it waits in its queue (Task.queuedInputs); withdrawing, cancelled: queuedInputs.ts.
+   * seqs: the owner messages its envelopes carry. echoed: a result whose model never ran (num_turns 0) took it, so it waits
+   * for the next result that ran, which takes it whether it echoes it again or not (reviewRuns.ts resultTook, d-0161).
    */
-  inputs: { uuid: UUID; text: string | null; owner?: OwnerRow; queued?: boolean; withdrawing?: boolean; cancelled?: boolean; seqs?: number[] }[];
+  inputs: {
+    uuid: UUID; text: string | null; owner?: OwnerRow; queued?: boolean; withdrawing?: boolean; cancelled?: boolean; seqs?: number[]; echoed?: boolean;
+  }[];
   /** The session's init advertised msg_lifecycle_v1 (command_lifecycle frames): only then a message shows Queued. */
   lifecycle: boolean;
   /** Owner rows the agent took in this session: withdrawing one answers "Already delivered" (409), not 404. */
@@ -454,8 +458,11 @@ export function systemAppend(t: Task, ext: Record<string, unknown> = {}): string
     "and later the answer. Only replies and question cards surely reach the owner; your thinking, files, the brief, report_progress " +
     "and message_agent never do. Dull keeps a message open until a reply without partial covers it, and sends you back if your turn " +
     "ends with one open.",
-    "- Your other text still shows in the task chat (short notes between tool calls fold into the activity): keep it to one short " +
-    "line, and don't repeat a reply there.",
+    "- Your other text shows in the task chat too: keep it to one short status line between tool calls (it folds into the " +
+    "activity). When a reply is the last thing you do this turn, pass endTurn: true on it: the turn then ends with no closing " +
+    "text. Call report_progress before that reply (its result can carry notes to act on); a last update_brief can go in the " +
+    "reply's message. Otherwise end with one short line " +
+    "at most. Never restate, sum up or point to a reply (\"I've answered…\").",
     "- Record something in your brief as told to the owner only once it is in a reply. If the owner asks whether you told them " +
     "something, check the recent chat you can see (after a context reset: the \"Recent chat\" section of your first message); if " +
     "it isn't there, say so and answer now.",
@@ -470,7 +477,8 @@ export function systemAppend(t: Task, ext: Record<string, unknown> = {}): string
     "- The question card is what the user reads, often on their phone: make each question self-contained. Start it with one short line, " +
     "then add the context they need to decide right in the question text (markdown is fine; the app shows it in full), and put each " +
     "option's consequence in its description. Never point to a message \"above\" or elsewhere; don't write a separate message just to explain a question.",
-    "- Finish with a brief summary in a reply: what you changed, how you verified it, and anything the user should check.",
+    "- Finish with a brief summary in a reply (endTurn: true): what you changed, how you verified it, and anything the user " +
+    "should check.",
     "- In text the owner reads (replies, questions, reports, summaries), name an automated test run by its system, job and " +
     "stage as far as you know them (e.g. \"GitHub Actions build, Android smoke tests\"), never a bare \"CI\".",
     "- Artifacts: to give the owner a page (report, dashboard, doc), publish it with the Artifact tool; to change an existing one, " +
@@ -909,7 +917,8 @@ function dullServer(taskId: string, ons: OnIntegration[]) {
 /**
  * reply (d-0135): the coordinator's message for the owner, a "text" row with `reply` (always shown as a message). It covers
  * the owner's open messages (Task.unanswered: ownerReplies.ts coverReply) and counts as the coordinator's text for the
- * turn's unread, the thread's preview and search, and Task.lastText. Sub-agents are refused in guardHook.
+ * turn's unread, the thread's preview and search, and Task.lastText. Sub-agents are refused in guardHook. endTurn (d-0161):
+ * the result's _meta makes Claude Code end the turn after this tool batch (replyResult).
  */
 function replyTool(taskId: string) {
   return tool("reply",
@@ -922,6 +931,9 @@ function replyTool(taskId: string) {
       text: z.string().describe("The message as the owner reads it: brief, plain words (markdown is fine)"),
       to: z.array(z.number().int()).optional().describe("The numbers of the owner's messages it answers (\"message N\"); omit = every open one"),
       partial: z.boolean().optional().describe("true = an acknowledgement or part of the answer: the messages stay open until a reply without it"),
+      endTurn: z.boolean().optional().describe("true = this is your last action this turn: the turn ends right after it, with no " +
+        "closing text. Call report_progress before it; a last update_brief can go in the same message. Fine with partial too (e.g. while " +
+        "background work runs)."),
     },
     async (input) => {
       const text = input.text.trim();
@@ -938,7 +950,7 @@ function replyTool(taskId: string) {
         if (input.partial) for (const seq of cover.to) l.acked.add(seq);
       }
       updateTask(taskId, (x) => { setUnanswered(x, cover.list); x.lastText = clip(text, 300); });
-      return { content: [{ type: "text" as const, text: replyResult(ownerMsgs(taskId, cover.list.map((x) => x.seq))) }] };
+      return replyResult(ownerMsgs(taskId, cover.list.map((x) => x.seq)), { partial: !!input.partial, endTurn: !!input.endTurn });
     },
     { alwaysLoad: true }); // never deferred behind tool search: every owner message needs it
 }
@@ -2485,8 +2497,12 @@ function open(
   // CLAUDE_CODE_ARTIFACT: the CLI withholds the Artifact tool from SDK sessions unless it is set ("sdk_default_off");
   // compactEnv: the hard context limit (auto-compaction), which also reaches the session's sub-agents (on a paired machine:
   // relayed by a runner LIMITS_MIN_RUNNER+).
+  // CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: Claude Code's reminder after a while without visible text (a reply doesn't count),
+  // retargeted so it never asks for a restated reply (ownerReplies.ts SILENT_TURN_REMINDER; relayed like compactEnv).
   // The extensions' env (SessionPlan.env): the guard expands $VARs from it too.
-  const env: Record<string, string | undefined> = { ...envOf(baseEnv()), CLAUDE_CODE_ARTIFACT: "1", ...compactEnv(db.settings.contextReset) };
+  const env: Record<string, string | undefined> = {
+    ...envOf(baseEnv()), CLAUDE_CODE_ARTIFACT: "1", ...compactEnv(db.settings.contextReset), CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: SILENT_TURN_REMINDER,
+  };
   const guardEnv = plans.some((p) => p.env) ? envOf(baseEnv()) : undefined;
   const planOptions = Object.assign({}, ...plans.map((p) => p.options ?? {})) as SessionPlan["options"];
   const hookOptions = Object.assign({}, ...plans.map((p) => p.guardHook ?? {})) as SessionPlan["guardHook"];
@@ -3489,7 +3505,8 @@ function onMessage(l: Live, m: SDKMessage) {
       break;
     }
     case "result": {
-      const [took, rest] = answered(l.inputs, m); // the messages this turn consumed (user_message_uuids)
+      // the messages this turn consumed (user_message_uuids); a turn whose model never ran holds the owner's (resultTook)
+      const [took, rest] = resultTook(l.inputs, m);
       l.inputs = rest;
       for (const x of took) for (const s of x.seqs ?? []) l.tookIn.add(s);
       if (!l.inputs.length && !l.held.length && getTask(taskId).stepsRefresh) updateTask(taskId, (x) => { delete x.stepsRefresh; });

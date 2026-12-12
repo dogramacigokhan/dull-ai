@@ -186,7 +186,7 @@ describe("sub-agent soft ask (subAgentTokens; second ask halfway to the hard lim
 describe("namedNotesSection (notes of the tasks a task names, in its first message)", () => {
   const tasks = [
     { id: "t_SELF0001", num: 41, title: "This one" },
-    { id: "t_AAAAAAAA", num: 35, title: "Fleet improvements" },
+    { id: "t_AAAAAAAA", num: 35, title: "Search improvements" },
     { id: "t_BBBBBBBB", num: 37, title: "Auto routine" },
     { id: "t_CCCCCCCC", num: 40, title: "No notes" },
   ];
@@ -201,7 +201,7 @@ describe("namedNotesSection (notes of the tasks a task names, in its first messa
   it("lists each named task's notes once (refs and ids), sorted, folders marked, capped", () => {
     const text = "Merged from d-0035 and t_BBBBBBBB (see d-0035 again), d-0040 has none, d-0041 is this task, d-9999 unknown.";
     const s = namedNotesSection(text, "t_SELF0001", tasks, list, folder)!;
-    expect(s).toContain(`- d-0035 "Fleet improvements" (t_AAAAAAAA): /data/notes/t_AAAAAAAA/\n  design.md, mocks/, review.md`);
+    expect(s).toContain(`- d-0035 "Search improvements" (t_AAAAAAAA): /data/notes/t_AAAAAAAA/\n  design.md, mocks/, review.md`);
     expect(s).toContain("n19.md (+2 more)");
     expect(s).not.toContain("n20.md");
     expect(s.match(/t_AAAAAAAA\)/g)).toHaveLength(1);

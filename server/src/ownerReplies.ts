@@ -96,10 +96,27 @@ export const replySentBackRow = (msgs: readonly OwnerMsg[]) =>
 export const replyGaveUpRow = (msgs: readonly OwnerMsg[]) =>
   `The agent ended its turn without answering your ${plural(msgs, "message", "messages")} (${times(msgs)})`;
 
-/** The reply tool's result: sent, and what is still open. */
-export const replyResult = (stillOpen: readonly OwnerMsg[]) =>
-  "Sent to the owner." +
-  (stillOpen.length ? ` Still open: ${stillOpen.map((m) => `message ${m.seq} (${hhmm(m.at)}) ${quote(m, 60)}`).join("; ")}.` : "");
+/**
+ * The reply tool's result once sent (d-0161): what is still open, and how the turn goes on. A full reply says not to restate
+ * it (the task chat would show the answer twice). endTurn: `_meta` "claude/endTurn" makes Claude Code end the turn right
+ * after this tool batch, with no further model call (so no closing text, and no "no visible output" nudge).
+ */
+export function replyResult(stillOpen: readonly OwnerMsg[], o: { partial: boolean; endTurn: boolean }) {
+  const next = o.endTurn ? " Your turn ends now." : o.partial ? "" : " Don't repeat, sum up or point to it in text (that shows " +
+    "as a second message); if nothing else is left, end with one short line at most.";
+  const open = stillOpen.length ? ` Still open: ${stillOpen.map((m) => `message ${m.seq} (${hhmm(m.at)}) ${quote(m, 60)}`).join("; ")}.` : "";
+  const text = (o.partial ? "Sent to the owner." : "Sent to the owner; it's in their chat.") + next + open;
+  return { content: [{ type: "text" as const, text }], ...(o.endTurn ? { _meta: { "claude/endTurn": true } } : {}) };
+}
+
+/**
+ * Claude Code's silent-turn reminder for a coordinator session (env CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT, d-0161). The CLI
+ * doesn't count a reply (an MCP tool call) as visible text, and its own reminder ("say in a few words what you're doing")
+ * made agents restate the reply they had just sent.
+ */
+export const SILENT_TURN_REMINDER =
+  "No visible text from you for a while. If you're still working, add one short status line (it folds into the activity). " +
+  "If you've just replied to the owner, don't repeat or sum up the reply: one short line at most.";
 
 /** The continuation note's section: the owner messages still waiting for a reply after a context reset or a wake. */
 export const waitingSection = (msgs: readonly OwnerMsg[]) =>

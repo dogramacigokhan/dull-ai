@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ReviewRun, Routine } from "../../shared/types.ts";
 import { db } from "../src/store.ts";
 import {
-  agentVersions, answered, failedRuns, finishedRun, finishRun, initReviewRuns, INTERRUPTED, KEEP_RUNS, usageDelta, usageTotals, withRun,
+  agentVersions, answered, failedRuns, finishedRun, finishRun, initReviewRuns, INTERRUPTED, KEEP_RUNS, resultTook, usageDelta, usageTotals, withRun,
   addRun, type UsageTotals,
 } from "../src/reviewRuns.ts";
 
@@ -52,6 +52,37 @@ describe("answered", () => {
     expect(answered(queued, {})).toEqual([[], queued]);
     const started = [{ uuid: "a", queued: false }, { uuid: "b", queued: true }];
     expect(answered(started, {})).toEqual([[started[0]], [started[1]]]);
+  });
+});
+
+describe("resultTook (d-0161)", () => {
+  type In = { uuid: string; queued?: boolean; seqs?: number[]; echoed?: boolean };
+  const ok = (num_turns: number, ids?: string[]) => ({ subtype: "success", num_turns, ...(ids ? { user_message_uuids: ids } : {}) });
+
+  it("a result whose model ran: as answered", () => {
+    const sent: In[] = [{ uuid: "h" }, { uuid: "w", seqs: [7] }, { uuid: "x", seqs: [8] }];
+    expect(resultTook(sent, ok(3, ["h", "w"]))).toEqual([[sent[0], sent[1]], [sent[2]]]);
+  });
+
+  it("a successful one whose model never ran keeps the owner's inputs it took, marked; housekeeping ones go", () => {
+    const sent: In[] = [{ uuid: "h" }, { uuid: "w", seqs: [7], queued: true }, { uuid: "x", seqs: [8] }];
+    const [took, rest] = resultTook(sent, ok(0, ["h", "w"]));
+    expect(took).toEqual([sent[0]]);
+    expect(rest).toEqual([sent[1], sent[2]]);
+    expect(sent[1]).toMatchObject({ echoed: true, queued: false });
+    expect(sent[2].echoed).toBeUndefined();
+    // the FIFO fallback (no uuids) too
+    const one: In[] = [{ uuid: "w", seqs: [7] }];
+    expect(resultTook(one, ok(0))).toEqual([[], one]);
+  });
+
+  it("the next result that ran takes the marked ones whether it echoes them again or not; an error result too", () => {
+    const sent: In[] = [{ uuid: "w", seqs: [7], echoed: true }, { uuid: "x", seqs: [8] }];
+    expect(resultTook(sent, ok(2, ["x"]))).toEqual([sent, []]);
+    expect(resultTook(sent, ok(2, ["zz"]))).toEqual([[sent[0]], [sent[1]]]);
+    expect(resultTook(sent, { subtype: "error_during_execution", num_turns: 0, user_message_uuids: ["x"] })).toEqual([sent, []]);
+    // another turn that never ran keeps holding it
+    expect(resultTook(sent, ok(0, ["w"]))).toEqual([[], sent]);
   });
 });
 

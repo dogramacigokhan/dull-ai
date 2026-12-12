@@ -104,8 +104,11 @@ export type RemoteOptions = { [K in RemoteOptionKey]?: unknown } & {
  * code stays on the server: the runner registers a relay per hook event that sends `hook` and waits for `hook_result`.
  */
 export const LIMITS_MIN_RUNNER = "0.10.0";
-/** The only env keys `limits.env` may set (both sides filter: relayedEnv). */
-export const RELAYED_ENV_KEYS = ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] as const;
+/**
+ * The only env keys `limits.env` may set (both sides filter: relayedEnv): the auto-compaction threshold and the silent-turn
+ * reminder's text (d-0161; an older runner drops it, so its agents get the CLI's own).
+ */
+export const RELAYED_ENV_KEYS = ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT"] as const;
 export interface RemoteLimits {
   /** Added to the agent's env on the machine: RELAYED_ENV_KEYS only, string values. */
   env?: Record<string, string>;

@@ -39,14 +39,15 @@ describe("remoteOptions", () => {
     const { options } = remoteOptions({ cwd: "/x", resume: undefined } as Options);
     expect(options).toEqual({ cwd: "/x", sdkMcpServers: {} });
   });
-  it("limits (a runner that relays them): only the auto-compaction env key, and every hook event with callbacks but PreToolUse", () => {
+  it("limits (a runner that relays them): only the relayed env keys, and every hook event with callbacks but PreToolUse", () => {
     const cb: HookCallback = async () => ({});
+    const relayed = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi." };
     const o = {
       cwd: "/x",
-      env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", SECRET_TOKEN: "x", PATH: "/bin" },
+      env: { ...relayed, SECRET_TOKEN: "x", PATH: "/bin" },
       hooks: { PreToolUse: [{ hooks: [cb] }], SubagentStart: [{ hooks: [cb] }], PostToolUse: [{ hooks: [cb] }], SessionStart: [{ hooks: [cb] }], Stop: [] },
     } as unknown as Options;
-    expect(remoteOptions(o, true).options.limits).toEqual({ env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45" }, hooks: ["SubagentStart", "PostToolUse", "SessionStart"] });
+    expect(remoteOptions(o, true).options.limits).toEqual({ env: relayed, hooks: ["SubagentStart", "PostToolUse", "SessionStart"] });
     expect(remoteOptions(o).options.limits).toBeUndefined(); // an older runner: none
     expect(remoteOptions({ cwd: "/x", hooks: { PreToolUse: [{ hooks: [cb] }] } } as unknown as Options, true).options.limits).toBeUndefined();
   });

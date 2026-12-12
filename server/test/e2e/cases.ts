@@ -15,7 +15,7 @@ import { remoteNotesDir, type RunnerBundle } from "../../../shared/runner.ts";
 import { taskRef } from "../../../shared/taskRef.ts";
 import { dullCheckoutHolder, inOwnWorktree } from "../../src/queue.ts";
 import { LOCAL_NAME, LOCAL_NAME_LOWER } from "../../src/util.ts";
-import { REPLY_SEND_BACKS } from "../../src/ownerReplies.ts";
+import { REPLY_SEND_BACKS, SILENT_TURN_REMINDER } from "../../src/ownerReplies.ts";
 import { NEVER_REPLY, ON_MIGRATION, SKIP_REPLY, textOf, unwrap, type FakeRequest } from "./fakeModel.ts";
 import {
   addConfigDir, api, approveUntil, askedWith, BASE, bash, boot, callTool, checkTranscripts, cookie, DATA, ended, events, fake, fakeModelEnv, removeTemp,
@@ -1199,7 +1199,9 @@ c("restart request vs background work: a task held by a background shell pauses 
     // the call-off arrives would close H's session (and lose its shell), so it couldn't be held again.
     await api("PATCH", "/api/settings", { idleCloseMinutes: 0.02 });
     // No task works now: the Dull agent tries the restart (no supervisor: it fails), which calls it off and wakes H.
-    await until(async () => { await denyR(); return (await failedRows()) > failedBefore; }, "the Dull agent's restart_server attempt");
+    // 90 s: under load the "no task working" wake can fold into the Dull agent's turn for the request itself, and the
+    // attempt then comes at the next one-minute check (d-0161: missed a 60 s wait by a second).
+    await until(async () => { await denyR(); return (await failedRows()) > failedBefore; }, "the Dull agent's restart_server attempt", 90_000);
     const woken = await approveUntil(h.id, (x, ev) => {
       const rows = statusRows(ev);
       return x.status === "running" && !!x.now?.text.startsWith("Waiting for background work: ") && rows.slice(rows.indexOf(paused)).some((row) => row.startsWith("running: Waiting for background work: "));
@@ -1785,6 +1787,30 @@ c("messages: owner replies — the coordinator answers a message with reply (rep
   assert(sentBack(c2.ev) === REPLY_SEND_BACKS && sys(c2.ev, GAVE_UP_ROW).length === 1 && !replyRows(c2.ev).length, infoC);
   assert(JSON.stringify(c2.t.unanswered) === JSON.stringify([{ seq: never.seq, sentBack: REPLY_SEND_BACKS, gaveUp: true }]), infoC);
   return `at once: reply to [${now.seq}]; late: plain text, sent back once, reply to [${late.seq}]; never: ${infoC}, status ${c2.t.status}`;
+});
+
+c("messages: a reply with endTurn ends the turn right after it (Claude Code honours the tool result's _meta): no further model call, no closing text, the message answered", async () => {
+  const t = await api<Task>("POST", "/api/tasks", { title: "End turn", description: reply("ENDTURN-FIRST"), projectId });
+  await api("POST", `/api/tasks/${t.id}/start`);
+  await settle(t.id, "the first turn");
+  const m = mark();
+  // the fake would write the closing text after the reply's result (its script goes on); the CLI must not ask it
+  const sent = await ownerSays(t.id, `${callTool("mcp__dull__reply", { text: "ENDTURN-ANSWER", endTurn: true })}\n${reply("ENDTURN-CLOSING")}`);
+  const d = await afterOwner(t.id, sent.seq, (_, ev) => replyRows(ev).length > 0 && ev.some((e) => e.event.kind === "result"), "the turn after the endTurn reply");
+  const asked = since(m);
+  const at = asked.findIndex((x) => x.answer.kind === "call" && x.answer.name === "mcp__dull__reply");
+  const later = at < 0 ? [] : asked.slice(at + 1).filter((x) => x.kind === "main" && x.session === asked[at].session);
+  const closing = asked.filter((x) => x.answer.kind === "text" && x.answer.text === "ENDTURN-CLOSING");
+  const nudged = askedWith(asked, "no visible output");
+  const rows = `rows [${d.ev.map((e) => (e.event.kind === "text" ? `${e.event.reply ? "reply" : "text"}:${e.event.text}` : e.event.kind)).join(" | ")}]`;
+  const info = `${asked.length} request(s) since the message, ${later.length} after the reply (${closing.length} for the closing text), ` +
+    `${nudged.length} nudged; ${rows}; open ${JSON.stringify(d.t.unanswered)}`;
+  const r = replyRows(d.ev);
+  assert(at >= 0, `the fake never called reply; ${info}`);
+  assert(r.length === 1 && r[0].text === "ENDTURN-ANSWER" && r[0].to.join() === String(sent.seq) && !d.t.unanswered?.length, info);
+  assert(!later.length && !closing.length && !nudged.length, `the CLI asked the model again after the endTurn reply; ${info}`);
+  assert(!d.ev.some((e) => e.event.kind === "text" && e.event.text.includes("ENDTURN-CLOSING")) && !sys(d.ev, SENT_BACK_ROW).length, info);
+  return `${info}; ${d.t.status}`;
 });
 
 c("messages: Send now — a queued owner message stops the running turn (quiet: no result or failed row, status stays running); it runs next and is answered with reply; unknown 404, taken 409", async () => {
@@ -2378,15 +2404,15 @@ const compactPctOf = (r: Settings["contextReset"]) => {
   return at > 0 ? Math.min(100, Math.max(1, Math.round((at / 1_000_000) * 100))) : undefined;
 };
 
-c("machines: context limits on the runner (d-0129) — the auto-compaction env reaches the agent's shell; a sub-agent gets the notes rule (SubagentStart) and, past the soft limit, the ask (PostToolUse) from the server's hooks, with the row", async () => {
+c("machines: context limits on the runner (d-0129) — the auto-compaction env (and the silent-turn reminder's, d-0161) reaches the agent's shell; a sub-agent gets the notes rule (SubagentStart) and, past the soft limit, the ask (PostToolUse) from the server's hooks, with the row", async () => {
   await ensureMac();
   const prev = (await state()).settings.contextReset;
   const r = (await api<Settings>("PATCH", "/api/settings", { contextReset: { subAgentTokens: 1000 } })).contextReset; // every sub-agent step is past it
   try {
     const m = mark();
-    fs.rmSync(path.join(mac.proj, "limits-pct.txt"), { force: true });
+    for (const f of ["limits-pct.txt", "limits-silent.txt"]) fs.rmSync(path.join(mac.proj, f), { force: true });
     const t = await remoteTask("Remote limits", [
-      bash('echo "PCT=$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" > limits-pct.txt'),
+      bash('echo "PCT=$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" > limits-pct.txt && echo "$CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT" > limits-silent.txt'),
       callTool("Agent", {
         subagent_type: "mechanic", model: "haiku", description: "Look around", run_in_background: false,
         prompt: [bash("echo LIMITS-SUB-1"), bash("echo LIMITS-SUB-2"), reply("LIMITS-SUB-DONE")].join("\n"),
@@ -2408,6 +2434,7 @@ c("machines: context limits on the runner (d-0129) — the auto-compaction env r
       `sub requests ${sub.length} (from ${[...new Set(sub.map((q) => q.client))].join(", ")}): rule in context ${ruled}, in its prompt ${ruleInPrompt}, ask ${asked}`;
     assert(finished(d) && d.lastText.includes("LIMITS-DONE"), info);
     assert(pct === `PCT=${compactPctOf(r)}`, `the auto-compaction env didn't reach the runner's agent; ${info}`);
+    assert(read("limits-silent.txt", mac.proj) === SILENT_TURN_REMINDER, `the silent-turn reminder's env didn't reach the runner's agent; ${info}`);
     assert(sub.length >= 2 && sub.every((q) => q.client.startsWith("dull-runner/")), `no sub-agent requests from the runner; ${info}`);
     assert(ruled && !ruleInPrompt, `the notes rule didn't come through SubagentStart (or stayed in the prompt); ${info}`);
     assert(asks.length >= 1 && asked, `no soft-limit ask relayed to the sub-agent; ${info}`);
