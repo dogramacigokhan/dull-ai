@@ -1,5 +1,9 @@
 # Dull
 
+<p align="center">
+  <img src="docs/media/dull-teaser.webp" alt="Dull in 50 seconds: Claude Code, enhanced. Tasks follow routines, the right model does each job, all your projects and machines run at once, and you run it all from your phone." width="960">
+</p>
+
 **Hand work to Claude Code from your phone. Come back to it done.**
 
 Claude Code is great when you sit with it. Dull is for when you don't. It runs Claude Code on your own always-on
