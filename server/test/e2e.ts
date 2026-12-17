@@ -2,7 +2,7 @@
 // that answers every agent, so it costs no tokens and reaches no real model. The groups in test/e2e/cases.ts run in
 // parallel, one child process each, with their own server, temp folders and fake model.
 // Run: bun run test:e2e (repo root or server/). E2E_ONLY=<text>: only the cases whose name holds it. E2E_VERBOSE=1: every
-// server log line.
+// server log line. E2E_JOBS=<n>: at most n groups at once (default: all).
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -54,8 +54,10 @@ async function runAll() {
     killAll("SIGTERM");
     setTimeout(() => process.exit(1), 2000).unref();
   };
-  console.log(`e2e (fake model): ${groups.length} groups in parallel: ${groups.join(", ")}`);
-  await Promise.all(groups.map((g) => new Promise<void>((resolve) => {
+  // E2E_JOBS=<n>: at most n groups at once (a busy computer times out under all of them); unset = every group at once
+  const jobs = Math.min(groups.length, Math.max(1, Math.floor(Number(process.env.E2E_JOBS)) || groups.length));
+  console.log(`e2e (fake model): ${groups.length} groups, ${jobs} at a time: ${groups.join(", ")}`);
+  const runGroup = (g: string) => new Promise<void>((resolve) => {
     const p = spawnTracked(process.execPath, [path.join(import.meta.dirname, "e2e.ts")], { env: { ...process.env, E2E_GROUP: g } });
     logs.set(g, []);
     const keep = (line: string) => { const l = logs.get(g)!; l.push(line); if (l.length > 40) l.shift(); if (verbose) console.log(`  [${g}] ${line}`); };
@@ -73,7 +75,11 @@ async function runAll() {
       if (code !== 0 && !done.some((d) => d.group === g)) console.log(`[${g}] exited with ${code}:\n${logs.get(g)!.slice(-15).map((l) => `    ${l}`).join("\n")}`);
       resolve();
     });
-  })));
+  });
+  let next = 0;
+  await Promise.all(Array.from({ length: jobs }, async () => {
+    while (next < groups.length) await runGroup(groups[next++]);
+  }));
   const pass = results.filter((r) => r.ok).length;
   const expected = cases.filter((k) => groups.includes(k.group) && (!only || k.name.includes(only) || (k.group === "core" && cases.filter((x) => x.group === "core").indexOf(k) < 2))).length;
   for (const g of groups) {

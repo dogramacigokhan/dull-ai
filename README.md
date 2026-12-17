@@ -56,7 +56,7 @@ Also behind the **?** buttons in the app.
 - [Keep Dull running](docs/guide/always-on.md) (start with the computer, updates) ·
   [Notifications](docs/guide/notifications.md) · [Your password](docs/guide/password.md)
 - [Pair another computer](docs/guide/pair-computer.md) · [Several Dull servers](docs/guide/several-servers.md) ·
-  [Integrations](docs/guide/integrations.md)
+  [Integrations](docs/guide/integrations.md) · [Claude accounts](docs/guide/claude-accounts.md)
 - [Data and secrets folders](docs/guide/secrets-folder.md) · [Keep Dull safe](docs/guide/security.md)
 
 ## Safety
@@ -68,6 +68,13 @@ Also behind the **?** buttons in the app.
   as a global hook: [Credentials guard](docs/MAC-SERVER.md#credentials-guard).
 - Dull drives Claude Code through Anthropic's Claude Agent SDK, which is under Anthropic's own terms, not this repo's
   MIT licence. You need your own Claude plan or API key.
+- **More than one Claude login** on the server computer (say, work and personal): Settings › Claude accounts shows
+  whether Claude Code is signed in and adds the others ([Claude accounts](docs/guide/claude-accounts.md)). Use only
+  Claude accounts that are your own, never share one, and follow Anthropic's
+  [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) and
+  [Claude Code's usage policy](https://code.claude.com/docs/en/legal-and-compliance), including their usage limits.
+  Dull isn't affiliated with Anthropic; how you use your accounts is your responsibility. A new account starts outside
+  Auto (which moves tasks between accounts by the room they have left); read [LEGAL.md](LEGAL.md) before you turn it on.
 
 ## Development
 `bun run dev:server` and `bun run dev:web` (Vite on :5173). Tests: `bun run test` in `server/` or `web/`, and

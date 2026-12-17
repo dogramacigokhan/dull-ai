@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentInfo, PendingRequest, Task } from "../../shared/types.ts";
 import {
   addRestartRequest, answeredCardNote, bootVerdict, bootWake, busyForRestart, cardsAfterBoot, checkoutMoving, clearRestartRequests, declinedCardNote, descendants,
-  keepsFleetWait, noteTaskIds, openCardsNote, pulledRestart, restart, restartPending, restartRequests, restartStatusText, setCheckoutMoving,
-  setPulledRestart, supervised, waitForCheckout, wakeForRestart, withRequest, type RestartRequest,
+  keepsFleetWait, liveMetText, noteTaskIds, openCardsNote, pulledRestart, restart, restartNote, restartPending, restartRequests, restartStatusText,
+  setCheckoutMoving, setPulledRestart, supervised, waitForCheckout, wakeForRestart, withRequest, type RestartRequest,
 } from "../src/restart.ts";
 import { db, draftTask } from "../src/store.ts";
 
@@ -85,6 +85,29 @@ describe("withRequest", () => {
     const again = withRequest(list, req("a", "new reason"));
     expect(again.map((r) => `${r.taskId}:${r.reason}`)).toEqual(["a:new reason", "b:change b"]);
   });
+  it("a worktree task's repeat carries its merged commit (pull)", () => {
+    const list = withRequest(withRequest([], req("a")), { ...req("w"), pull: "abc1234" });
+    expect(withRequest(list, { ...req("w", "again"), pull: "def5678" })).toEqual([req("a"), { ...req("w", "again"), pull: "def5678" }]);
+  });
+});
+
+describe("restartNote (what the boot reads)", () => {
+  it("names the requesters and their reasons, leaves pull requests out (their liveWait wakes them), marks auto-pull's", () => {
+    const asked = [req("a", "queue fix"), { ...req("w", "merged fix"), pull: "abc1234" }];
+    expect(restartNote("queue fix", asked, AT)).toEqual({ reason: "queue fix", byTaskIds: ["a"], reasons: { a: "queue fix" }, at: AT });
+    expect(restartNote("pulled 2 commits", asked, AT, "auto-pull")).toMatchObject({ byTaskIds: ["a"], by: "auto-pull" });
+  });
+});
+
+describe("liveMetText (the Dull agent hears of met liveWaits)", () => {
+  const woken = [{ num: 7, title: "Queue fix" }, { num: 12, title: "New tool" }];
+  it("null with none woken; a row only after another restart; woken (a message) after auto-pull's", () => {
+    expect(liveMetText([], true)).toBeNull();
+    expect(liveMetText(woken, false)).toEqual({ row: 'The server now runs merged changes live: woken to verify d-0007 "Queue fix", d-0012 "New tool"', message: null });
+    const pulled = liveMetText(woken.slice(0, 1), true)!;
+    expect(pulled.row).toBe('Auto-pull\'s restart brought merged changes live: woken to verify d-0007 "Queue fix"');
+    expect(pulled.message).toMatch(/^\[Dull\] Auto-pull's restart brought .*No action is needed unless the owner asks\.$/);
+  });
 });
 
 describe("noteTaskIds", () => {
@@ -126,6 +149,16 @@ describe("restartStatusText", () => {
     const text = restartStatusText([req("c")], [task("c", "paused", { pausedFor: "restart" }), task("p", "paused")], []);
     expect(text).toMatch(/No task is working now\.\nPaused for the restart \(woken after it\): "Task c" \(task:c\)$/);
   });
+  it("marks a worktree task's merged commit (pull request)", () => {
+    const text = restartStatusText([req("c", "queue fix"), { ...req("w", "merged fix"), pull: "abc1234" }], [task("c", "review"), task("w", "review")], []);
+    expect(text).toContain('- "Task c" (task:c): queue fix\n- "Task w" (task:w): merged fix (merged; needs the checkout fast-forwarded to origin/main)');
+  });
+  it("lists a wait-only liveWait task apart: no reason to restart", () => {
+    const liveWait = { sha: "abc1234", reason: "merged fix", at: AT };
+    const text = restartStatusText([req("c")], [task("c", "paused", { pausedFor: "restart" }), task("w", "paused", { pausedFor: "restart", liveWait })], []);
+    expect(text).toContain('Paused for the restart (woken after it): "Task c" (task:c)\nWaiting for their merged change to go live');
+    expect(text).toMatch(/no reason to restart now\): "Task w" \(task:w\)$/);
+  });
 });
 
 describe("bootWake (what recover does with each task)", () => {
@@ -156,6 +189,20 @@ describe("bootWake (what recover does with each task)", () => {
     expect(wake("p", "paused", note)).toBeNull();
     expect(wake("p", "paused", null, { ...started, pausedFor: "owner" })).toBeNull(); // the owner's Pause waits for a message too
     for (const s of ["review", "done", "stopped", "draft"] as const) expect(wake("p", s, note), s).toBeNull();
+  });
+  it("a merged worktree change (Task.liveWait): woken to verify on the boot that meets it, else it stays paused for the restart", () => {
+    const liveWait = { sha: "abc1234", reason: "the merged fix", at: AT };
+    const verify = "The server restarted with your change, and the new server answers on its port: the merged fix.";
+    // met (its commit is in the boot commit), on any boot: woken like a requester
+    for (const n of [note, null]) expect(bootWake(task("w", "review", { ...started, liveWait }), n, false, true)).toEqual({
+      message: `${verify} Verify it, then report.`, row: "The server restarted with your change. Verifying it.",
+    });
+    expect(bootWake(task("w", "paused", { ...started, liveWait, pausedFor: "restart" }), null, false, true)?.message).toBe(`${verify} Verify it, then carry on with your open steps.`);
+    // unmet and paused for the restart: waits (never the plain carry-on), with or without a note
+    for (const n of [note, null]) expect(bootWake(task("w", "paused", { ...started, liveWait, pausedFor: "restart" }), n, false, false)).toEqual({
+      message: null, row: "The server restarted without your merged change yet; waiting for the restart that brings it live.", waits: true,
+    });
+    expect(bootWake(task("w", "review", { ...started, liveWait }), note, false, false)).toBeNull(); // unmet, turn ended: stays
   });
 });
 

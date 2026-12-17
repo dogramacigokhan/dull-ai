@@ -4,17 +4,23 @@
 // server restarts through the preflight when server code changed. Follow-ups that didn't go through stay owed
 // (AutoPullSettings.owed) and are tried again. A branch that can't fast-forward goes to the Dull agent once per upstream
 // commit: it starts a task to merge. Never pushes, never resets. Only under the supervisor. Other projects: projectPull.ts.
+// Also here: the Dull agent's pull_and_restart (pullNow) and restart_server's decision (restartServer: a worktree task's
+// merged commit (restart.ts RestartRequest.pull) is pulled into this checkout first), and a worktree task's request_restart
+// checks (landedState: merged and live yet?, mainBlocker: can the checkout take main now?; d-0174). recordBootHead runs in
+// index.ts's boot, before agent.recover.
 import { spawn, spawnSync } from "node:child_process";
 import { syncSpawn } from "./syncSpawn.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { AutoPullSettings, AutoPullStatus, PullEvery } from "../../shared/types.ts";
-import { db, flush, persist } from "./store.ts";
+import { taskRef } from "../../shared/taskRef.ts";
+import { addEvent, db, flush, persist } from "./store.ts";
 import { broadcast } from "./bus.ts";
 import { getAgent } from "./agents.ts";
 import { DULL_AGENT } from "./messages.ts";
 import {
-  busyForRestart, killTree, pullInProgress, restart, restarting, restartPending, setPulledRestart, setPullInProgress, supervised,
+  busyForRestart, dropRestartRequests, killTree, pullInProgress, restart, restarting, restartPending, restartRequests, setPulledRestart,
+  setPullInProgress, supervised, type RestartRequest,
 } from "./restart.ts";
 import { envVar } from "./legacy.ts";
 import { isSelfProject } from "./seed.ts";
@@ -140,7 +146,7 @@ export function withPullLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 let boot: { root: string; head: string } | null = null;
-/** The commit the running server booted from (startAutoPull, at boot). */
+/** The commit the running server booted from (index.ts boot, before agent.recover: its liveWait check needs it). */
 export function recordBootHead(root = REPO_ROOT): string | null {
   const r = syncSpawn("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8", timeout: GIT_TIMEOUT_MS, windowsHide: true });
   const head = r.status === 0 ? r.stdout.trim() : "";
@@ -148,6 +154,18 @@ export function recordBootHead(root = REPO_ROOT): string | null {
   return liveHead();
 }
 export const liveHead = () => boot?.head ?? null;
+
+const SHA = /^[0-9a-f]{7,64}$/;
+/** `sha` is `of` or one of its ancestors in `root`'s repo (worktrees share the object store). An unknown commit: false. */
+export const isAncestor = async (root: string, sha: string, of: string) =>
+  SHA.test(sha) && (await git(root, ["merge-base", "--is-ancestor", sha, of])).code === 0;
+
+/** isAncestor, sync (agent.recover at boot: each task's Task.liveWait against the boot commit). */
+export function isAncestorSync(sha: string, of: string, root = REPO_ROOT): boolean {
+  if (!SHA.test(sha) || !SHA.test(of)) return false;
+  const r = syncSpawn("git", ["-C", root, "merge-base", "--is-ancestor", sha, of], { encoding: "utf8", timeout: GIT_TIMEOUT_MS, windowsHide: true });
+  return r.status === 0;
+}
 
 /** The live code (the boot commit, else `from`) differs from `head` where a restart is needed; `files` = from..head. */
 async function liveCodeChanged(root: string, from: string, head: string, files: string[]): Promise<boolean> {
@@ -375,7 +393,7 @@ async function apply(h: AutoPullHooks, root: string, from: string, upstream: str
   h.note(`Auto-pull: ${moved ? `${pulled.toLowerCase()} from ${upstream}` : pulled}; restarting`);
   flush(); // persist is debounced and the restart exits
   try {
-    await restart(moved ? `pulled ${plural(n, "commit")} from ${upstream}` : `to run ${short(head)}`, 1000, true);
+    await restart(moved ? `pulled ${plural(n, "commit")} from ${upstream}` : `to run ${short(head)}`, 1000, "auto-pull");
     return true;
   } catch (e: any) {
     return fail(h, from, head, `${pulled} but the new code failed the preflight; the server keeps running the old code`, String(e?.message ?? e));
@@ -576,12 +594,110 @@ async function afterPull(root: string, base: Moved, moved: string, o: PullNowOpt
   }
 }
 
+// ---------- a worktree task's merged change goes live (d-0174) ----------
+export type Landed = { state: "unmerged" | "live" | "waits"; sha: string } | { state: "error"; reason: string };
+
+/**
+ * request_restart from a Dull task in its own worktree (agent.ts): fetches origin's main there, then says whether the
+ * worktree's HEAD is still off origin/main ("unmerged": land it first), already in the live server's boot commit ("live":
+ * verify now) or waits for a restart that brings it in ("waits"). Moves no checkout. live = the boot commit (liveHead).
+ */
+export async function landedState(worktree: string, o: { root?: string; live?: string | null } = {}): Promise<Landed> {
+  const fetched = await git(worktree, ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], NET_TIMEOUT_MS);
+  if (fetched.code !== 0) return { state: "error", reason: `Couldn't fetch origin/main: ${firstLine(fetched)}` };
+  const sha = await headOf(worktree);
+  if (!SHA.test(sha)) return { state: "error", reason: "Couldn't read your worktree's HEAD." };
+  if (!(await isAncestor(worktree, sha, "refs/remotes/origin/main"))) return { state: "unmerged", sha };
+  const live = o.live === undefined ? liveHead() : o.live;
+  return { state: live && (await isAncestor(o.root ?? REPO_ROOT, sha, live)) ? "live" : "waits", sha };
+}
+
+/**
+ * Whether the server's checkout can take main now for a worktree task's merged commit (restart_server then pulls it): null
+ * when it is on main or no task holds it (busyIn: a task in that checkout, projectPull.ts repoWorker), else who holds it on
+ * which branch (the change goes live once that task lands and merge sync moves the checkout back to main).
+ */
+export async function mainBlocker(root: string, busyIn: (root: string) => string | null): Promise<{ holder: string; branch: string } | null> {
+  const cur = (await git(root, ["symbolic-ref", "--short", "-q", "HEAD"])).stdout.trim();
+  if (cur === "main") return null;
+  const holder = busyIn(root);
+  return holder ? { holder, branch: cur || "a detached HEAD" } : null;
+}
+
+export type RestartServer =
+  | { ok: true; restart: "now" | "pending"; detail: string; dropped: string[] }
+  | { ok: false; failed: boolean; why: string; detail: string; dropped: string[] };
+
+export type RestartServerOptions = Omit<PullNowOptions, "reason">;
+
+const titled = (id: string) => {
+  const t = db.tasks.find((x) => x.id === id);
+  return t ? `${taskRef(t.num)} "${t.title}"` : id;
+};
+
+/**
+ * The owner turned pulling Dull's own repo off: Settings › About › Pull updates "never", or DULL_AUTO_PULL=off. Then nothing
+ * on Dull's behalf fetches origin into its checkout (d-0197 audit): a worktree task's merged change waits for the owner.
+ */
+export const pullsOff = () => db.settings.autoPull.every === "never" || envVar("AUTO_PULL") === "off";
+
+/**
+ * restart_server's decision (dullAgent.ts wraps it). A pending pull request (RestartRequest.pull) whose commit the server's
+ * checkout lacks: pullNow("main") first (its refusals change nothing; it installs, builds and restarts now when idle, else
+ * pending), else the plain restart. A refused pull, or pulling turned off (pullsOff: no fetch at all), drops those pull
+ * requests (each gets a row; their Task.liveWait stays, so the restart that brings main in wakes them) and restarts for
+ * the rest when any is pending; with none left it is refused.
+ * failed: the restart (or the pull's install or build) went wrong, so the caller clears the requests (restartFailed).
+ * dropped: the dropped requesters (they lose pausedFor: agent.ts releaseFromRestart / restartCalledOff).
+ */
+export async function restartServer(reason: string, h: PullNowHooks, o: RestartServerOptions = {}): Promise<RestartServer> {
+  const root = o.root ?? REPO_ROOT;
+  const head = await headOf(root);
+  const owed: RestartRequest[] = [];
+  for (const r of restartRequests()) if (r.pull && !(head && (await isAncestor(root, r.pull, head)))) owed.push(r);
+  let lead = "", dropped: string[] = [];
+  if (owed.length) {
+    const p = pullsOff() ? null : await pullNow("main", h, { ...o, root, reason }); // null: pulling is off, nothing fetched
+    if (p?.ok) {
+      if (p.restartError) return { ok: false, failed: true, why: p.restartError, detail: p.detail, dropped };
+      if (p.restart === "failed") return { ok: false, failed: true, why: p.detail, detail: p.detail, dropped };
+      if (p.restart !== "none") return { ok: true, restart: p.restart, detail: p.detail, dropped };
+      lead = `${p.detail} `;
+    } else {
+      dropped = owed.map((r) => r.taskId);
+      dropRestartRequests(dropped);
+      const row = !p
+        ? "Pulling updates is off on this Dull, so the server's checkout doesn't take main: your merged change waits until the " +
+          "owner updates Dull, and the restart that brings it live wakes you to verify it."
+        : `The server's checkout can't take main now (${clip(oneLine(p.reason), 200)}): your merged change waits, and the ` +
+          "restart that brings it live wakes you to verify it.";
+      for (const id of dropped) addEvent(id, { kind: "system", text: row });
+      const who = dropped.map(titled).join(", ");
+      const why = !p
+        ? `Pulling updates is off (Settings › About › Pull updates "never", or DULL_AUTO_PULL=off), so restart_server doesn't ` +
+          `fetch origin/main for ${who}: the owner has to update Dull (pull_and_restart when they ask for it, or by hand)`
+        : `Couldn't bring origin/main into the server's checkout for ${who}: ${p.reason}`;
+      const waits = !p
+        ? "Their merged changes wait; the restart that runs them (after the owner updates Dull) wakes them to verify."
+        : "Their merged changes wait for the checkout; the restart that brings main in (auto-pull's, or a later restart_server) wakes them to verify.";
+      if (!restartPending()) return { ok: false, failed: false, why, detail: `Not restarted. ${why} ${waits}`, dropped };
+      lead = `${why} ${waits} Restarting for the other requests. `;
+    }
+  }
+  try {
+    await (o.restartFn ?? ((r, d) => restart(r, d)))(reason, 5000);
+  } catch (e: any) {
+    const why = String(e?.message ?? e);
+    return { ok: false, failed: true, why, detail: `${lead}${why}`, dropped };
+  }
+  return { ok: true, restart: "now", detail: `${lead}Preflight passed.`, dropped };
+}
+
 /**
  * On boot: checks Dull's repo, then `then` (projectPull.ts: the other projects' repos), every minute, one after the other.
  * Only under the supervisor (it restarts the server) and unless DULL_AUTO_PULL=off.
  */
 export function startAutoPull(h: AutoPullHooks, then: () => Promise<void>) {
-  recordBootHead();
   if (!supervised || envVar("AUTO_PULL") === "off") {
     console.log(`Auto-pull is off (${!supervised ? "not started with bun start" : "DULL_AUTO_PULL=off"}).`);
     return;

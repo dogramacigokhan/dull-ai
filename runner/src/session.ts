@@ -8,7 +8,7 @@ import {
   type Query, type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { checkToolCall, scrubEnv } from "../../scripts/creds-guard.mjs";
-import { HOOK_RELAY_MS, relayedEnv, type ControlOp, type RemoteOptions, type RunnerCap, type RunnerFrame, type RunnerGuard } from "../../shared/runner.ts";
+import { HOOK_RELAY_MS, PROJECTS_WRITE_ASK, projectsWrites, relayedEnv, type ControlOp, type RemoteOptions, type RunnerCap, type RunnerFrame, type RunnerGuard } from "../../shared/runner.ts";
 import { pickOptions, refusedOptions, relayedHooks, withoutPlan, withPlan } from "./pure.ts";
 import { logError, VERSION } from "./home.ts";
 
@@ -76,7 +76,8 @@ export class Session {
       hooks,
       // CLAUDE_CODE_ARTIFACT: the CLI withholds the Artifact tool from SDK sessions unless it is set ("sdk_default_off");
       // relayedEnv: the server's auto-compaction threshold (CLAUDE_AUTOCOMPACT_PCT_OVERRIDE), for the agent and its sub-agents,
-      // and the silent-turn reminder's text (CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT)
+      // the silent-turn reminder's text (CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT) and the project's linked claude.ai Project
+      // (CLAUDE_PROJECT_UUID, d-0172: the Projects tool)
       env: {
         ...scrubEnv(process.env, this.link.guard), ...relayedEnv(o.limits?.env), CLAUDE_AGENT_SDK_CLIENT_APP: `dull-runner/${VERSION}`, CLAUDE_CODE_ARTIFACT: "1",
       },
@@ -201,10 +202,16 @@ export class Session {
     });
   };
 
-  /** This machine's credentials guard: always on (the server can't turn it off); blocks are reported to the server. */
+  /**
+   * This machine's credentials guard: always on (the server can't turn it off); blocks are reported to the server. A save
+   * or delete in the linked claude.ai Project asks (every mode but bypass): the Projects tool allows itself, and the ask
+   * goes to the server's canUseTool, the owner's card (d-0172).
+   */
   private guardHook: HookCallback = async (input) => {
     if (input.hook_event_name !== "PreToolUse") return {};
     const v = checkToolCall(input.tool_name, input.tool_input, input.cwd, this.link.guard, this.link.caps);
+    if (v.allowed && projectsWrites(input.tool_name, input.tool_input) && input.permission_mode !== "bypassPermissions")
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: PROJECTS_WRITE_ASK } };
     if (v.allowed) return {};
     this.link.send({
       t: "guard_block", task: this.task, ...(input.agent_id ? { agentId: input.agent_id } : {}), tool: input.tool_name, input: input.tool_input, reason: v.reason,

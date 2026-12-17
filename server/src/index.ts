@@ -32,11 +32,11 @@ import { sameOrigin, securityHeaders } from "./security.ts";
 import { addThreadEntry, DULL_AGENT, listConversations, pruneConversations } from "./messages.ts";
 import { initDullAgent, wakeDullAgent } from "./dullAgent.ts";
 import { runReview, startCuration } from "./curation.ts";
-import { startAutoPull } from "./autoPull.ts";
+import { recordBootHead, startAutoPull } from "./autoPull.ts";
 import { projectPullTick } from "./projectPull.ts";
 import { startMergeSync } from "./mergeSync.ts";
 import { initReviewRuns } from "./reviewRuns.ts";
-import { exitNow, restart, supervised } from "./restart.ts";
+import { exitNow, liveMetText, restart, supervised } from "./restart.ts";
 import { BOOT_NONCE, checkOwnPort, keepPortFromChildren, NONCE_PATH, portFailed } from "./portCheck.ts";
 import { suggestRoutine, optimizeRoutine, summarizeFromLog, inspectProject, loadModels } from "./assist.ts";
 import { initPlanUsage, planUsageOnConnect } from "./usage.ts";
@@ -445,10 +445,15 @@ async function boot() {
   startIntegrations(); // adapters found, older task fields migrated, then detect + connect (before recover: its waits check them)
   const recost = recostTasks(); // older tasks' cost from their logs, once (before recover: a resume continues their session's total)
   if (recost.checked) console.log(`Task costs recomputed from their logs: ${recost.raised} of ${recost.checked} rose`);
-  agent.recover();
+  const bootHead = recordBootHead(); // the commit this server runs: auto-pull diffs from it, recover meets Task.liveWait with it
+  const recovered = agent.recover(bootHead);
   initAutoStart((id) => { agent.start(id, "auto"); }); // drafts on Dull's own project with a routine start 5 minutes after their last change
   initSchedules(); // scheduled jobs: a tick shortly after boot, then every minute (schedules.ts)
   initDullAgent();
+  // tasks this boot woke to verify their merged change (d-0174): woken after auto-pull's own restart, else a row
+  const met = liveMetText(recovered.liveMet, recovered.byAutoPull);
+  if (met?.message) wakeDullAgent(met.row, met.message);
+  else if (met) addThreadEntry(DULL_AGENT, { kind: "system", text: met.row });
   initReviewRuns(); // a review still running was cut off by the restart
   startCuration(wakeDullAgent); // the daily routine review (Settings.curation)
   const pullHooks = { wake: wakeDullAgent, note: (text: string) => addThreadEntry(DULL_AGENT, { kind: "system", text }), pumpQueue: agent.pumpQueue };

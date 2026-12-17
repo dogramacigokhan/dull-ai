@@ -44,6 +44,13 @@ export interface Project {
    */
   machineCheck?: string;
   /**
+   * The owner's claude.ai Project linked to this one (owner, 2026-12-12, d-0172): its uuid, lower case. Its task sessions
+   * get env CLAUDE_PROJECT_UUID, so Claude Code's Projects tool reads that Project's instructions, docs and files (reads
+   * go through without a card; project_write / project_delete keep the approval card). PATCH takes a claude.ai project
+   * link (https://claude.ai/project/<uuid>) or the bare uuid; "" / null clears it; anything else is a 400. Absent = none.
+   */
+  claudeProject?: string;
+  /**
    * The built-in Dull project (its folder is this app's repo): this PC only, can't be removed. Set by the server on
    * every project it sends (GET /api/state, SSE "project", POST / PATCH answers), never stored; absent = any other project.
    */
@@ -1102,12 +1109,20 @@ export interface Task {
    */
   told?: { push: PushKind[]; unread: PushKind[]; due?: PushKind };
   /**
-   * Only while status is "paused" (owner, 2026-11-15): "restart" = the turn ended while a server restart was pending, so
-   * the task waits for it ("Waiting for restart") and the server wakes it after the boot with a note to carry on.
+   * Only while status is "paused" (owner, 2026-11-15): "restart" = the turn ended while a server restart was pending (or
+   * while its Task.liveWait waits for one), so the task waits for it ("Waiting for restart") and the server wakes it after
+   * the boot with a note to carry on (with an unmet liveWait it only drops pausedFor then, d-0174).
    * "owner" (d-0133) = the owner paused it (POST /api/tasks/:id/pause: the turn interrupted, the session and worktree
    * kept, no slot held, no push, not in Needs you, "Paused by you"); a message (Resume sends "Continue") carries it on.
    */
   pausedFor?: "restart" | "owner";
+  /**
+   * Server-written (owner, 2026-12-14; d-0174): a Dull task that worked in its own worktree landed its branch and called
+   * request_restart: `sha` = its merged HEAD (on origin/main), which the live server doesn't run yet; `reason` = its
+   * request's one line; `at` = when. Every boot whose commit holds `sha` wakes the task to verify its change and clears it
+   * (also after a crash or a manual stop); a boot without it leaves it waiting. Persisted, unlike the restart requests.
+   */
+  liveWait?: { sha: string; reason: string; at: string };
   /** A migration to another computer, from scheduled until the session opens there (docs/MACHINES.md §11). */
   migration?: TaskMigration;
   /** Only while status is "queued": it waits for its Claude login to be under its plan limit again (TaskLimitWait). */
@@ -2293,7 +2308,7 @@ export type SseEventName = keyof SseEventMap;
 // GET    /api/me                                                  -> 204 | 401
 // GET    /api/state                                               -> AppState
 // POST   /api/projects              Partial<Project>              -> Project   (path "" / absent = no folder on this PC; at least one folder)
-// PATCH  /api/projects/:id          Partial<Project>              -> Project   (name, description, exclusive, kind, path, machinePaths, defaultRoutineId, autoPull: { every }, machineCheck (string, "" / null clears); autoPull not on the Dull project)
+// PATCH  /api/projects/:id          Partial<Project>              -> Project   (name, description, exclusive, kind, path, machinePaths, defaultRoutineId, autoPull: { every }, machineCheck (string, "" / null clears), claudeProject (a claude.ai project link or uuid, "" / null clears); autoPull not on the Dull project)
 // DELETE /api/projects/:id                                        -> 204
 // POST   /api/projects/inspect      { path }                      -> ProjectInspection  (stored on the project with that path, if any; this PC's folders only)
 //        Folders: path = this PC's (must exist; "" = none); machinePaths { <machineId>: "/abs/posix/path" } on POST, merged per

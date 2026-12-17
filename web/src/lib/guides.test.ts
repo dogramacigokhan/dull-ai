@@ -5,6 +5,7 @@ import {
   GUIDE_SOURCES,
   type GuideId,
   guideIdFromHref,
+  guideText,
   guideTitle,
   guideVars,
   parseIndex,
@@ -35,11 +36,21 @@ describe("the bundled guides", () => {
 
   it("uses only placeholders the app fills, and links only to guides that exist", () => {
     for (const id of ids) {
-      const filled = fillPlaceholders(GUIDE_SOURCES[id], VARS);
+      const filled = guideText(id, VARS);
       expect(filled, id).not.toMatch(/\{\{/);
       for (const [, href] of filled.matchAll(/\]\(([^)]+)\)/g))
         if (!/^https?:/.test(href!)) expect(guideIdFromHref(href), `${id} → ${href}`).not.toBeNull();
     }
+  });
+});
+
+describe("guideText", () => {
+  it("shows a link to a repository file outside the guides as plain text, keeps the others", () => {
+    const text = guideText("claude-accounts", VARS);
+    expect(GUIDE_SOURCES["claude-accounts"]).toContain("[LEGAL.md](../../LEGAL.md)");
+    expect(text).not.toContain("](../");
+    expect(text).toContain('read "Several Claude accounts" in LEGAL.md.');
+    expect(text).toContain("[Data and secrets folders](secrets-folder.md)");
   });
 });
 

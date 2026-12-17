@@ -105,10 +105,11 @@ export type RemoteOptions = { [K in RemoteOptionKey]?: unknown } & {
  */
 export const LIMITS_MIN_RUNNER = "0.10.0";
 /**
- * The only env keys `limits.env` may set (both sides filter: relayedEnv): the auto-compaction threshold and the silent-turn
- * reminder's text (d-0161; an older runner drops it, so its agents get the CLI's own).
+ * The only env keys `limits.env` may set (both sides filter: relayedEnv): the auto-compaction threshold, the silent-turn
+ * reminder's text (d-0161; an older runner drops it, so its agents get the CLI's own) and the project's linked claude.ai
+ * Project (CLAUDE_PROJECT_UUID, d-0172; runner 0.11.3+, an older one drops it: no Projects tool there).
  */
-export const RELAYED_ENV_KEYS = ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT"] as const;
+export const RELAYED_ENV_KEYS = ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT", "CLAUDE_PROJECT_UUID"] as const;
 export interface RemoteLimits {
   /** Added to the agent's env on the machine: RELAYED_ENV_KEYS only, string values. */
   env?: Record<string, string>;
@@ -130,6 +131,22 @@ export function relayedEnv(env: unknown): Record<string, string> {
 }
 /** How long the runner waits for a `hook_result`; past it (or when the session ends) the hook answers {}. */
 export const HOOK_RELAY_MS = 10_000;
+
+// ---------- the linked claude.ai Project (d-0172) ----------
+// Here, not in a server module, because the runner's own guard hook uses it too and its bundle ships only this shared file.
+/** Claude Code's built-in tool for the session's claude.ai Project (env CLAUDE_PROJECT_UUID, Project.claudeProject). */
+export const PROJECTS_TOOL = "Projects";
+const PROJECTS_READS = new Set(["project_info", "project_read", "project_search", "project_memory_list", "project_memory_read"]);
+/** A Projects call that only reads (info, docs, search, memory): canUseTool lets it through without a card. */
+export const projectsReads = (tool: string, input: unknown): boolean =>
+  tool === PROJECTS_TOOL && PROJECTS_READS.has(String((input as { method?: unknown } | null)?.method));
+/**
+ * Any other Projects call (project_write, project_delete, a method added later) changes the owner's Project. The tool
+ * allows itself by default (CLI 2.1.323), so the guard hooks (this PC's and the runner's) ask in every mode but bypass and
+ * the owner gets the usual approval card.
+ */
+export const projectsWrites = (tool: string, input: unknown): boolean => tool === PROJECTS_TOOL && !projectsReads(tool, input);
+export const PROJECTS_WRITE_ASK = "A save or delete in the owner's claude.ai Project: it needs the owner's approval.";
 
 /** Guard config as sent in `welcome` (= shared/types.ts GuardConfig). The runner forces enabled: true. */
 export interface RunnerGuard {

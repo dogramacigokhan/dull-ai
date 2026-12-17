@@ -4,6 +4,7 @@
 import type { About } from "@shared/types";
 import alwaysOn from "@guide/always-on.md?raw";
 import awayFromHome from "@guide/away-from-home.md?raw";
+import claudeAccounts from "@guide/claude-accounts.md?raw";
 import fixedAddress from "@guide/fixed-address.md?raw";
 import integrations from "@guide/integrations.md?raw";
 import notifications from "@guide/notifications.md?raw";
@@ -27,6 +28,7 @@ export const GUIDE_SOURCES = {
   "secrets-folder": secretsFolder,
   notifications,
   integrations,
+  "claude-accounts": claudeAccounts,
   security,
 } as const;
 
@@ -121,8 +123,14 @@ export function guideVars(
 }
 
 /** One guide, ready to show: placeholders filled, split into title / In short / rest. */
-export const guide = (id: GuideId, vars: GuideVars): GuideParts =>
-  splitGuide(fillPlaceholders(GUIDE_SOURCES[id], vars));
+export const guide = (id: GuideId, vars: GuideVars): GuideParts => splitGuide(guideText(id, vars));
+
+/**
+ * A guide's text as the app shows it: placeholders filled, and a link to a repository file outside the guides
+ * (`[LEGAL.md](../../LEGAL.md)`, which works on GitHub) shown as its plain text, since the app doesn't serve those files.
+ */
+export const guideText = (id: GuideId, vars: GuideVars): string =>
+  fillPlaceholders(GUIDE_SOURCES[id], vars).replace(/\[([^\]]+)\]\((?:\.\.\/)+[^)]*\)/g, "$1");
 
 /** The guides in the README's order, with titles and blurbs. */
 export const GUIDE_INDEX: readonly GuideEntry[] = parseIndex(INDEX_SOURCE);

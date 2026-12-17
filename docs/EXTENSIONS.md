@@ -2,7 +2,9 @@
 
 An **extension** is a feature that lives in its own folders inside the three packages and reaches the rest of Dull only
 through a small interface: hooks on the server, opaque fields in the contract, slots in the web app. Take the folders
-away and Dull builds, runs and passes its tests the same; this checkout ships none.
+away and Dull builds, runs and passes its tests the same. This checkout ships one, `accounts`: the Claude accounts (more
+than one Claude login on the server computer; how to use it: `docs/guide/claude-accounts.md`, its code map and design
+notes: `server/src/extensions/accounts/docs/`). It is a working example of the parts below.
 
 It is not an integration. An [integration](INTEGRATIONS.md) hands work to another AI tool through an adapter (a manifest
 and a command in any language) that Dull finds at run time. An extension is TypeScript that is compiled into the server

@@ -9,7 +9,9 @@ import {
 } from "../../runner/src/pure.ts";
 import { runningService } from "../../runner/src/install.ts";
 import { checkToolCall, DEFAULT_GUARD, scrubEnv } from "../../scripts/creds-guard.mjs";
-import { createJoiner, heartbeatTimings, relayedEnv, RUNNER_PART_CHARS, splitFrame, type RunnerCap } from "../../shared/runner.ts";
+import {
+  createJoiner, heartbeatTimings, projectsReads, projectsWrites, relayedEnv, RUNNER_PART_CHARS, splitFrame, type RunnerCap,
+} from "../../shared/runner.ts";
 
 describe("insideRoots", () => {
   const roots = ["/Users/me/Projects"];
@@ -35,9 +37,10 @@ describe("pickOptions", () => {
 });
 
 describe("context limits (open's options.limits)", () => {
-  it("relayedEnv: only the auto-compaction and silent-turn reminder keys, string values", () => {
-    expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi.", PATH: "/evil", NODE_OPTIONS: "--inspect" }))
-      .toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi." });
+  it("relayedEnv: only the auto-compaction, silent-turn reminder and claude.ai Project keys, string values", () => {
+    const uuid = "0b5e7c1a-2d3f-4a6b-8c9d-0e1f2a3b4c5d";
+    expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi.", CLAUDE_PROJECT_UUID: uuid, PATH: "/evil", NODE_OPTIONS: "--inspect" }))
+      .toEqual({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi.", CLAUDE_PROJECT_UUID: uuid });
     expect(relayedEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: 45 })).toEqual({});
     expect(relayedEnv(null)).toEqual({});
   });
@@ -46,6 +49,21 @@ describe("context limits (open's options.limits)", () => {
     expect(relayedHooks(["SubagentStart", "PreToolUse", "PostToolUse", "PostToolUse", "Nope", 3], known)).toEqual(["PostToolUse", "SubagentStart"]);
     expect(relayedHooks("PostToolUse", known)).toEqual([]);
     expect(relayedHooks(undefined, known)).toEqual([]);
+  });
+});
+
+describe("the linked claude.ai Project's tool (d-0172)", () => {
+  it("reads pass without a card; writes, deletes and unknown methods ask; other tools are neither", () => {
+    for (const method of ["project_info", "project_read", "project_search", "project_memory_list", "project_memory_read"]) {
+      expect(projectsReads("Projects", { method })).toBe(true);
+      expect(projectsWrites("Projects", { method })).toBe(false);
+    }
+    for (const input of [{ method: "project_write" }, { method: "project_delete" }, { method: "project_rename" }, {}, null]) {
+      expect(projectsReads("Projects", input)).toBe(false);
+      expect(projectsWrites("Projects", input)).toBe(true);
+    }
+    expect(projectsReads("Read", { method: "project_read" })).toBe(false);
+    expect(projectsWrites("Write", { method: "project_write" })).toBe(false);
   });
 });
 

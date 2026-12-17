@@ -8,12 +8,18 @@
 // in memory: a restart takes them into its note (their tasks are woken after the boot to verify), a failed one clears them.
 // A task whose turn ends while a request is pending pauses for the restart (Task.pausedFor, progress.ts turnEndStatus):
 // it holds no slot, so the restart can happen, and bootWake carries it on after the boot (owner, 2026-11-15).
+// A Dull task in its own worktree asks once its branch is merged (owner, 2026-12-14; d-0174): its merged commit waits in
+// Task.liveWait (persisted, unlike the requests), and its request carries the commit (RestartRequest.pull) so restart_server
+// fast-forwards the server's checkout to origin/main first (autoPull.ts restartServer). Such a request stays out of the
+// note: every boot whose commit holds the liveWait wakes the task to verify (agent.recover, bootWake `met`), whoever
+// restarted; until then the task stays paused for the restart.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { AgentInfo, PendingRequest, QuestionAnswer, Task } from "../../shared/types.ts";
+import { taskRef } from "../../shared/taskRef.ts";
 import { addEvent, DATA_DIR, db } from "./store.ts";
 import { isWorking, pausedByOwner } from "./queue.ts";
 import { splitAwait } from "./integrations/manifest.ts";
@@ -34,11 +40,19 @@ const OUTPUT_SETTLE_MS = 200; // the test boot answered: its last output may sti
 /**
  * Why the server restarted; the next boot reads it once (agent.recover). byTaskIds = the tasks that asked (woken to
  * verify their change), reasons = each one's own reason. byTaskId: a note written before 2026-11-14 (one requester).
+ * by "auto-pull": auto-pull's own restart (autoPull.ts apply): the boot tells the Dull agent which merged changes it
+ * brought live (d-0174).
  */
-export interface RestartNote { reason: string; byTaskIds?: string[]; reasons?: Record<string, string>; at: string; byTaskId?: string | null }
+export interface RestartNote {
+  reason: string; byTaskIds?: string[]; reasons?: Record<string, string>; at: string; byTaskId?: string | null; by?: "auto-pull";
+}
 
-/** A coordinator's request_restart, waiting for the Dull agent to restart at a safe moment. */
-export interface RestartRequest { taskId: string; reason: string; at: string }
+/**
+ * A coordinator's request_restart, waiting for the Dull agent to restart at a safe moment. pull (d-0174): a worktree task's
+ * merged commit: restart_server fast-forwards the server's checkout to origin/main first when its HEAD lacks it. A pull
+ * request never goes into the note: the task's Task.liveWait wakes it at the boot that runs its commit.
+ */
+export interface RestartRequest { taskId: string; reason: string; at: string; pull?: string }
 
 /** The Dull agent's pull_and_restart moved the checkout while tasks worked: pending like a request until it restarts. */
 export interface PulledRestart { reason: string; at: string }
@@ -51,6 +65,33 @@ export function withRequest(list: RestartRequest[], r: RestartRequest): RestartR
 
 /** The tasks a note says asked for the restart (an old note: its single byTaskId). */
 export const noteTaskIds = (n: RestartNote | null): string[] => (n ? n.byTaskIds ?? (n.byTaskId ? [n.byTaskId] : []) : []);
+
+/**
+ * The note a restart writes (pure): the requesters and their reasons, but not pull requests (a worktree task's merged
+ * commit: its Task.liveWait wakes it at the boot that runs the commit, d-0174). by: auto-pull's own restart.
+ */
+export function restartNote(reason: string, asked: RestartRequest[], at: string, by?: RestartNote["by"]): RestartNote {
+  const mine = asked.filter((r) => !r.pull);
+  return { reason, byTaskIds: mine.map((r) => r.taskId), reasons: Object.fromEntries(mine.map((r) => [r.taskId, r.reason])), at, ...(by ? { by } : {}) };
+}
+
+/**
+ * The Dull agent hears which tasks a boot woke to verify their merged change (their Task.liveWait met; recover). After
+ * auto-pull's own restart it is woken (row + message: nobody else told it), after any other restart a row is enough. null:
+ * none woken.
+ */
+export function liveMetText(woken: Pick<Task, "num" | "title">[], byAutoPull: boolean): { row: string; message: string | null } | null {
+  if (!woken.length) return null;
+  const names = woken.map((t) => `${taskRef(t.num)} "${t.title}"`).join(", ");
+  const row = `${byAutoPull ? "Auto-pull's restart brought" : "The server now runs"} merged changes live: woken to verify ${names}`;
+  return {
+    row,
+    message: byAutoPull
+      ? `[Dull] ${row}. Auto-pull restarted the server once no task was working, and the boot ran their merged commits. ` +
+        "No action is needed unless the owner asks."
+      : null,
+  };
+}
 
 /**
  * Whether a restart now would cut `t`'s work short: its coordinator is working (queue.ts isWorking), or one of its
@@ -71,17 +112,25 @@ export function restartStatusText(
 ): string {
   const title = (id: string) => tasks.find((t) => t.id === id)?.title ?? id;
   const working = tasks.filter((t) => busyForRestart(t, agents));
-  const paused = tasks.filter((t) => t.status === "paused" && t.pausedFor === "restart");
+  const forRestart = tasks.filter((t) => t.status === "paused" && t.pausedFor === "restart");
+  // a liveWait with no request (the checkout was held): only a restart that runs its merged commit wakes it, so it's no reason to restart
+  const waitsOnly = (t: Task) => !!t.liveWait && !requests.some((r) => r.taskId === t.id);
+  const paused = forRestart.filter((t) => !waitsOnly(t));
+  const waiting = forRestart.filter(waitsOnly);
   const note = (t: Task) =>
     !isWorking(t) ? " (its sub-agents are still working)" : requests.some((r) => r.taskId === t.id) ? " (a requester, ending its turn)" : "";
   return [
     ...(requests.length || !pull ? [`Restart requests pending (${requests.length}):`] : []),
-    ...requests.map((r) => `- "${title(r.taskId)}" (task:${r.taskId}): ${r.reason}`),
+    ...requests.map((r) => `- "${title(r.taskId)}" (task:${r.taskId}): ${r.reason}${r.pull ? " (merged; needs the checkout fast-forwarded to origin/main)" : ""}`),
     ...(pull ? [`The Dull agent pulled ${pull.reason}: it restarts once no task is working.`] : []),
     working.length
       ? `Working now (${working.length}): ${working.map((t) => `"${t.title}" (task:${t.id})${note(t)}`).join(", ")}`
       : "No task is working now.",
     ...(paused.length ? [`Paused for the restart (woken after it): ${paused.map((t) => `"${t.title}" (task:${t.id})`).join(", ")}`] : []),
+    ...(waiting.length
+      ? [`Waiting for their merged change to go live (woken by the restart that runs it once the checkout has main; no reason to restart now): ` +
+        waiting.map((t) => `"${t.title}" (task:${t.id})`).join(", ")]
+      : []),
   ].join("\n");
 }
 
@@ -92,8 +141,12 @@ export function restartStatusText(
  */
 export const heldForRestart = (t: Pick<Task, "status" | "pausedFor">) => t.status === "paused" && t.pausedFor === "restart";
 
-/** A task's boot (agent.recover): it goes to the queue with `message` first in its queuedMessages (null: none) and a system `row`. */
-export interface BootWake { message: string | null; row: string }
+/**
+ * A task's boot (agent.recover): it goes to the queue with `message` first in its queuedMessages (null: none) and a system
+ * `row`. waits (d-0174): the restart didn't bring its merged change (Task.liveWait): it stays paused for the restart, with
+ * the row (agent.recover queues it only for server lines held for the restart; its turn end pauses for it again).
+ */
+export interface BootWake { message: string | null; row: string; waits?: true }
 
 const INTERRUPTED = "Whatever was in flight was interrupted (a tool call, a command, running sub-agents): check where it got to before relying on it";
 
@@ -103,24 +156,29 @@ const INTERRUPTED = "Whatever was in flight was interrupted (a tool call, a comm
  * again (no message: the session it opens gets the task prompt).
  * - running / waiting: resumed, told why. A waiting task whose cards are all detached (an earlier boot) had ended its
  *   turn on them: it stays waiting, like a turn-ended task.
- * - a requester (note.byTaskIds) whose turn had ended (review, done, failed, queued, paused; not stopped, nor paused by
- *   the owner): woken to verify its change; paused for the restart, it then carries on with its open steps.
- * - paused for the restart (Task.pausedFor), on any boot: woken to carry on. A plain paused task, or one the owner paused,
- *   waits for a message.
+ * - a requester (note.byTaskIds, or `met`: its Task.liveWait commit is in the boot commit, d-0174) whose turn had ended
+ *   (review, done, failed, queued, paused; not stopped, nor paused by the owner): woken to verify its change; paused for the
+ *   restart, it then carries on with its open steps.
+ * - paused for the restart with a liveWait the boot didn't meet: not woken (waits): it stays paused for the boot that runs it.
+ * - paused for the restart (Task.pausedFor) without an unmet liveWait, on any boot: woken to carry on. A plain paused task,
+ *   or one the owner paused, waits for a message.
  */
 export function bootWake(
-  t: Pick<Task, "id" | "status" | "startedAt" | "pausedFor"> & { pending?: PendingRequest[] }, note: RestartNote | null, again: "scripts" | "worktree" | false = false,
+  t: Pick<Task, "id" | "status" | "startedAt" | "pausedFor" | "liveWait"> & { pending?: PendingRequest[] }, note: RestartNote | null,
+  again: "scripts" | "worktree" | false = false, met = false,
 ): BootWake | null {
-  const asked = !!note && noteTaskIds(note).includes(t.id);
+  const mine = met && t.liveWait ? t.liveWait.reason : note && noteTaskIds(note).includes(t.id) ? note.reasons?.[t.id] ?? note.reason : null;
   const onCards = t.status === "waiting" && !!t.pending?.length && t.pending.every((p) => p.detached);
   if (!onCards && (t.status === "running" || t.status === "waiting")) {
     const why = note ? `The server restarted (${note.reason})` : "The server stopped while this was running";
     const row = again === "scripts" ? "Running its scripts again." : again === "worktree" ? "Creating its worktree again." : "Resuming.";
-    return { message: again ? null : resumeNote(note, t.id, true), row: `${why}. ${row}` };
+    return { message: again ? null : resumeNote(note, mine, true), row: `${why}. ${row}` };
   }
   const forRestart = t.status === "paused" && t.pausedFor === "restart";
-  if (asked && t.startedAt && !pausedByOwner(t) && (onCards || ["review", "done", "failed", "queued", "paused"].includes(t.status)))
-    return { message: resumeNote(note, t.id, false, forRestart), row: "The server restarted with your change. Verifying it." };
+  if (mine !== null && t.startedAt && !pausedByOwner(t) && (onCards || ["review", "done", "failed", "queued", "paused"].includes(t.status)))
+    return { message: resumeNote(note, mine, false, forRestart), row: "The server restarted with your change. Verifying it." };
+  if (forRestart && t.liveWait && !met)
+    return { message: null, row: "The server restarted without your merged change yet; waiting for the restart that brings it live.", waits: true };
   if (forRestart)
     return {
       message: `The Dull server restarted${note ? ` (${note.reason})` : ""} while you were paused for it. Carry on where you left off.`,
@@ -139,10 +197,13 @@ export function keepsFleetWait(t: Pick<Task, "id" | "status" | "awaiting">, note
     !cutOff && !noteTaskIds(note).includes(t.id);
 }
 
-/** The message that resumes (wasWorking) or wakes a task after a boot; a requester is told to verify its change first. */
-function resumeNote(r: RestartNote | null, taskId: string, wasWorking: boolean, carryOn = false) {
-  if (r && noteTaskIds(r).includes(taskId)) // only a boot whose port check passed (portCheck.ts) gets this far
-    return `The server restarted with your change, and the new server answers on its port: ${r.reasons?.[taskId] ?? r.reason}. ` +
+/**
+ * The message that resumes (wasWorking) or wakes a task after a boot; a requester (mine = its reason: it asked for this
+ * restart, or its liveWait is met) is told to verify its change first.
+ */
+function resumeNote(r: RestartNote | null, mine: string | null, wasWorking: boolean, carryOn = false) {
+  if (mine !== null) // only a boot whose port check passed (portCheck.ts) gets this far
+    return `The server restarted with your change, and the new server answers on its port: ${mine}. ` +
       (carryOn ? "Verify it, then carry on with your open steps." : "Verify it, then report.") +
       (wasWorking ? ` You were still working when it restarted. ${INTERRUPTED}, then continue where you left off.` : "");
   return `${r ? `The Dull server restarted (${r.reason})` : "The Dull server stopped (stopped by hand, a crash, or the PC restarted)"} ` +
@@ -220,8 +281,13 @@ export function declinedCardNote(req: PendingRequest, note: string | undefined, 
 let requests: RestartRequest[] = [];
 /** The pending requests (a deleted task's request is dropped). */
 export const restartRequests = () => requests.filter((r) => db.tasks.some((t) => t.id === r.taskId));
-export const addRestartRequest = (taskId: string, reason: string) => { requests = withRequest(requests, { taskId, reason, at: now() }); };
+/** pull: a worktree task's merged commit (RestartRequest.pull). */
+export const addRestartRequest = (taskId: string, reason: string, pull?: string) => {
+  requests = withRequest(requests, { taskId, reason, at: now(), ...(pull ? { pull } : {}) });
+};
 export const clearRestartRequests = () => { requests = []; pulled = null; };
+/** Drops these tasks' requests (restart_server couldn't bring main in for their merged commits, autoPull.ts restartServer). */
+export const dropRestartRequests = (taskIds: string[]) => { requests = requests.filter((r) => !taskIds.includes(r.taskId)); };
 
 let pulled: PulledRestart | null = null;
 export const setPulledRestart = (reason: string) => { pulled = { reason, at: now() }; };
@@ -252,11 +318,12 @@ export async function waitForCheckout(ms = CHECKOUT_WAIT_MS): Promise<string | n
 
 /**
  * Preflight, then exit for the supervisor after `delayMs` (time for the reply to reach the caller). The pending requests
- * go into the note, so their tasks are woken after the boot. Throws 409 with the reason when it can't: the server keeps
- * running and the requests stay (the caller decides). While auto-pull pulls, only its own restart (fromPull) goes. A merge
- * fast-forward is waited for, up to `waitMs`.
+ * go into the note, so their tasks are woken after the boot (pull requests don't: restartNote). Throws 409 with the reason
+ * when it can't: the server keeps running and the requests stay (the caller decides). While auto-pull pulls, only its own
+ * restart (fromPull) goes; "auto-pull" = auto-pull's own (apply), marked in the note. A merge fast-forward is waited for, up
+ * to `waitMs`.
  */
-export async function restart(reason: string, delayMs: number, fromPull = false, waitMs = CHECKOUT_WAIT_MS) {
+export async function restart(reason: string, delayMs: number, fromPull: boolean | "auto-pull" = false, waitMs = CHECKOUT_WAIT_MS) {
   const still = fromPull ? null : await waitForCheckout(waitMs);
   if (still) throw new HttpError(409, still);
   if (pulling && !fromPull) throw new HttpError(409, "Auto-pull is pulling; it restarts the server itself when done.");
@@ -272,9 +339,9 @@ export async function restart(reason: string, delayMs: number, fromPull = false,
   }
   const asked = restartRequests();
   if (pulled) reason = `${reason}; the Dull agent pulled ${pulled.reason}`;
-  const note: RestartNote = { reason, byTaskIds: asked.map((r) => r.taskId), reasons: Object.fromEntries(asked.map((r) => [r.taskId, r.reason])), at: now() };
+  const note = restartNote(reason, asked, now(), fromPull === "auto-pull" ? "auto-pull" : undefined);
   fs.writeFileSync(NOTE_FILE, JSON.stringify(note));
-  for (const r of asked) addEvent(r.taskId, { kind: "system", text: "Restarting the server with your change in a few seconds" });
+  for (const id of noteTaskIds(note)) addEvent(id, { kind: "system", text: "Restarting the server with your change in a few seconds" });
   console.log(`Restarting (${reason})`);
   setTimeout(() => exitNow(RESTART_EXIT), delayMs);
 }

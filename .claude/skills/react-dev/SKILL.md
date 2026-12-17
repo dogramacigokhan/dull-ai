@@ -32,7 +32,7 @@ web/src/
   lib/                  api.ts (fetch wrapper), sse.ts (one EventSource → query cache), queryKeys.ts,
                         format.ts (time/ETA/bytes/cost), usePref.ts (localStorage, try/catch), utils.ts (cn)
   ext/                  the extension seam (docs/EXTENSIONS.md): registry.ts (registerWebExtension), Slot, ExtRow,
-                        useExtState, load.ts; import from `@/ext`. extensions/<id>/ = an extension's web part (none ships)
+                        useExtState, load.ts; import from `@/ext`. extensions/<id>/ = an extension's web part (accounts ships)
   components/ui/        shadcn primitives (generated; edit sparingly)
   components/           shared composites: StatusPill, StepsTracker, NeedsYouCard, EmptyState, Markdown,
                         ResponsivePanel (Sheet ≥1024px / vaul Drawer on phones); charts/ (Sparkline, AreaChartCard)

@@ -31,7 +31,8 @@ import {
   type Blocker, type RunKind,
 } from "./queue.ts";
 import { folderMachines, folderOn, taskFolder, taskMachine } from "../../shared/folders.ts";
-import { afterProjectPrefix, withProjectPrefix } from "../../shared/projects.ts";
+import { afterProjectPrefix, claudeProjectUrl, findProject, withProjectPrefix } from "../../shared/projects.ts";
+import { coordinatorClaudeLink, updateProject } from "./projects.ts";
 import { taskRef } from "../../shared/taskRef.ts";
 import { createWorktree, gitToplevel, removeWorktree, worktreeSafety } from "./worktree.ts";
 import {
@@ -67,7 +68,7 @@ import {
 import { costStep } from "./cost.ts";
 import { checkToolCall } from "../../scripts/creds-guard.mjs";
 import {
-  addRestartRequest, answeredCardNote, bootWake, cardsAfterBoot, checkoutMoving, declinedCardNote, keepsFleetWait, openCardsNote, pullInProgress, restartPending,
+  addRestartRequest, answeredCardNote, bootWake, cardsAfterBoot, checkoutMoving, declinedCardNote, dropRestartRequests, keepsFleetWait, openCardsNote, pullInProgress, restartPending,
   restartRequests, restartStatusText, heldForRestart, subAsker, takeRestartNote, typeCheck,
 } from "./restart.ts";
 import { isSelfProject } from "./seed.ts";
@@ -89,7 +90,7 @@ import { splitAwait, toolMatches } from "./integrations/manifest.ts";
 import { nothingDone, routineTools, type CommandGate } from "./routineTools.ts";
 import { cardSlots, commandCard, MAX_OPEN_CARDS, reviewCommands } from "./commandReview.ts";
 import { addToolRequest, dropToolRequest, requestMessage } from "./toolChanges.ts";
-import { LIMITS_MIN_RUNNER, LOCAL_MACHINE } from "../../shared/runner.ts";
+import { LIMITS_MIN_RUNNER, LOCAL_MACHINE, PROJECTS_WRITE_ASK, projectsReads, projectsWrites } from "../../shared/runner.ts";
 import {
   isLimitHit, limitResumeNote, limitRow, limitUntil, limitWindow, machineLimitClears, machineOutPushText, machineWait, outUntil, planOutPushText,
   RESUME_NOW_ROW, turnLimit, type LimitInfo, type TurnLimit,
@@ -116,6 +117,8 @@ import {
 import { checkResult, runProbe } from "./probe.ts";
 import { carrying, notesDelta, onCarried, sendNotesBeforeOpen, startCarry } from "./notesCarry.ts";
 import { cleanAtTaskEnd, cleanWorktreesTool, leftoverNudgeFor } from "./worktreeSweep.ts";
+import { isAncestorSync, landedState, liveHead, mainBlocker, pullsOff, REPO_ROOT } from "./autoPull.ts";
+import { repoWorker, workerLabel } from "./projectPull.ts";
 import { PAGE_TOOLS, mcpServersKey, noteMcpServers, seenMcpServers, subAgentMcpDenials } from "./subAgentMcp.ts";
 import {
   coverReply, dropMessage, envelopeSeqs, openMessage, replyGaveUpRow, replyPlan, replyResult, replySendBackText, replySentBackRow,
@@ -161,6 +164,8 @@ interface Live {
   /** The last result was an error/interrupt, so the SDK will throw at stream end; that throw is expected. */
   lastResultWasError: boolean;
   idleTimer: NodeJS.Timeout | null;
+  /** The project's session env changed since this process started (its linked claude.ai Project, d-0172): close at the next idle moment. */
+  envStale?: boolean;
   announced: boolean;
   /** Agent tool calls of this session: tool_use id -> input (model/effort for the sub-agent it spawns). */
   agentCalls: Map<string, Record<string, unknown>>;
@@ -350,16 +355,18 @@ function stepText({ step: s, depth, number, group }: FlatStep, fleet: boolean): 
 }
 
 const LAND_PR = path.resolve(import.meta.dirname, "../../scripts/land-pr.mts");
-/** The Working folder line of a Dull task in its own worktree (owner, 2026-12-02: Dull tasks the owner starts run in parallel).
- *  It names scripts/land-pr.mts only where this copy of Dull has it (the public copy doesn't). */
+/** How a worktree task lands its branch: scripts/land-pr.mts only where this copy of Dull has it (the public copy doesn't). */
+const landHow = () =>
+  fs.existsSync(LAND_PR)
+    ? "land your branch with scripts/land-pr.mts from this worktree"
+    : "push your branch, open a pull request with gh from this worktree and get it merged with a merge commit (a squash leaves your commit off main)";
+/** The Working folder line of a Dull task in its own worktree (owner, 2026-12-02: Dull tasks the owner starts run in parallel;
+ *  2026-12-14, d-0174: request_restart once merged, woken to verify once the server runs the merged change). */
 const dullWorktreeLine = () =>
   "Dull's live server runs from its main checkout, not from this worktree, and another Dull task may be working there: leave " +
   "the main checkout alone. Install dependencies here first (`bun install` in server/, web/ and runner/; never link node_modules " +
-  "from the main checkout). Your server changes don't go live from here (no request_restart; `bun run build` only builds this " +
-  "worktree's copy): " +
-  (fs.existsSync(LAND_PR)
-    ? "land your branch with scripts/land-pr.mts from this worktree, and Dull makes the merged change live by itself."
-    : "push your branch and open a pull request with gh from this worktree; once it is merged, Dull makes the change live by itself.");
+  "from the main checkout). Your server changes go live only once merged into main (`bun run build` only builds this " +
+  `worktree's copy): ${landHow()}, then call request_restart; you are woken to verify once the server runs the merged change.`;
 
 /**
  * The routine part of a coordinator's prompt: the routine, its steps and guidelines, and its How to work rules. systemAppend
@@ -589,6 +596,22 @@ function teamSection(m: Settings["models"], notes: string): string[] {
   ];
 }
 
+/** Dull's tools only the coordinator may call (guardHook refuses them to sub-agents), with the refusal; service_* by prefix. */
+const COORDINATOR_ONLY: Record<string, string> = {
+  push_branches: "Only the coordinator pushes branches: ask it.",
+  update_runner: "Only the coordinator updates a machine's runner: ask it.",
+  reply: "Only the coordinator replies to the owner: put it in your result.",
+  set_claude_project: "Only the coordinator links a Claude Project, when the owner asks for it: ask it.",
+};
+
+/** A sub-agent's call (agentId set) of a coordinator-only Dull tool: the refusal; else null. */
+export function coordinatorOnly(toolName: string, agentId: string | undefined): string | null {
+  if (!agentId || !toolName.startsWith("mcp__dull__")) return null;
+  const name = toolName.slice("mcp__dull__".length);
+  if (name.startsWith("service_")) return "Only the coordinator starts and stops services: ask it.";
+  return Object.hasOwn(COORDINATOR_ONLY, name) ? COORDINATOR_ONLY[name] : null;
+}
+
 /**
  * PreToolUse hook: the credentials guard. Runs for every tool call (also auto-approved ones and subagents). notes: the
  * task's notes folder: a Read / Write / Edit there the guard lets through is allowed without asking (additionalDirectories
@@ -613,14 +636,8 @@ function guardHook(taskId: string, notes: string | undefined, env: Record<string
     if (before) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: before } };
     const fleetDenial = subAgentDenial(input.tool_name, input.agent_id, allIntegrations().map((i) => i.prefix));
     if (fleetDenial) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: fleetDenial } };
-    if (input.agent_id && input.tool_name.startsWith("mcp__dull__service_"))
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Only the coordinator starts and stops services: ask it." } };
-    if (input.agent_id && input.tool_name === "mcp__dull__push_branches")
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Only the coordinator pushes branches: ask it." } };
-    if (input.agent_id && input.tool_name === "mcp__dull__update_runner")
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Only the coordinator updates a machine's runner: ask it." } };
-    if (input.agent_id && input.tool_name === "mcp__dull__reply")
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Only the coordinator replies to the owner: put it in your result." } };
+    const onlyCoordinator = coordinatorOnly(input.tool_name, input.agent_id);
+    if (onlyCoordinator) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: onlyCoordinator } };
     if (live.get(taskId)?.moveTo && !input.tool_name.startsWith("mcp__dull__"))
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: MOVING_DENIAL } };
     const v = checkToolCall(input.tool_name, input.tool_input, input.cwd, agentGuard(), db.capabilities, env);
@@ -636,6 +653,9 @@ function guardHook(taskId: string, notes: string | undefined, env: Record<string
       // In auto mode too: the blanket allow below would skip the approval a Bash call with the same command gets
       if (input.tool_name === "mcp__dull__service_start" && input.permission_mode !== "bypassPermissions")
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "A service runs a shell command: it needs the approval a Bash call would." } };
+      // A save or delete in the linked claude.ai Project (d-0172): the Projects tool allows itself, so the card comes from here
+      if (projectsWrites(input.tool_name, input.tool_input) && input.permission_mode !== "bypassPermissions")
+        return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: PROJECTS_WRITE_ASK } };
       // Dull's own tools: auto mode's classifier must not refuse them (it denied save_routine for coordinators)
       if (input.tool_name.startsWith("mcp__dull__"))
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Dull's own tools." } };
@@ -891,9 +911,12 @@ function dullServer(taskId: string, ons: OnIntegration[]) {
       }),
     ...routineTools({ by: "agent", agentId: coordinatorId(taskId), taskId }, commandGate(taskId)),
     requestToolChangeTool(taskId),
+    setClaudeProjectTool(taskId),
     briefTool(coordinatorId(taskId)),
     ...agentTools(coordinatorId(taskId)),
-    ...(canEditSelf(taskId) && !getTask(taskId).worktreeAt ? [requestRestartTool(taskId)] : []), // a worktree's code isn't the live server's
+    // in its own worktree (this PC): the variant for a merged change (the live server runs the main checkout)
+    ...(canEditSelf(taskId) && (!getTask(taskId).worktreeAt || taskMachine(getTask(taskId)) === LOCAL_MACHINE)
+      ? [requestRestartTool(taskId, !!getTask(taskId).worktreeAt)] : []),
     ...(hasScripts(taskId) ? [runScriptTool(taskId)] : []),
     ...(picksRoutine(getTask(taskId)) ? [pickRoutineTool(taskId, ons)] : []), // Auto: no routine when the session opened
     confirmHandoffTool((ready, note) => {
@@ -1035,39 +1058,139 @@ const canEditSelf = (taskId: string) => selfTask(getTask(taskId));
 /**
  * Only for tasks that can change Dull itself: their server changes go live without the owner. They don't restart
  * the server themselves (it would interrupt every running task): the request goes to the Dull agent, which restarts
- * at a safe moment (owner, 2026-11-14; restart.ts, dullAgent.ts).
+ * at a safe moment (owner, 2026-11-14; restart.ts, dullAgent.ts). worktree: the task works in its own worktree, which the
+ * live server doesn't run: its merged change goes live through the server's checkout (requestLive, d-0174).
  */
-const requestRestartTool = (taskId: string) =>
+const requestRestartTool = (taskId: string, worktree: boolean) =>
   tool("request_restart",
-    "Ask for a server restart so your server-side changes (server/, shared/) go live. Call it once, when they are complete " +
-    "and committed. It type-checks the server first: if that fails you get the errors and nothing is requested. Otherwise " +
-    "the Dull agent restarts the server at a safe moment, when no task is working (you never restart it yourself). " +
-    "After the restart you are woken with a note to verify your change. Web-only changes don't need it: bun run build is " +
-    "enough (open pages need a reload).",
+    worktree
+      ? "Ask for the server restart that makes your merged server-side changes (server/, shared/, scripts/, runner/) live. " +
+        "You work in your own worktree, which the live server doesn't run: land your branch first, then call it once. It " +
+        "checks your commit is on origin/main (else nothing is requested). Then the Dull agent fast-forwards the server's " +
+        "checkout to origin/main and restarts at a safe moment, or, while another task works in that checkout on its branch, " +
+        "your change goes live after that task lands (auto-pull restarts then). Either way you are woken with a note to " +
+        "verify your change once the server runs it. Web-only changes don't need it: Dull builds the web app after the merge."
+      : "Ask for a server restart so your server-side changes (server/, shared/) go live. Call it once, when they are complete " +
+        "and committed. It type-checks the server first: if that fails you get the errors and nothing is requested. Otherwise " +
+        "the Dull agent restarts the server at a safe moment, when no task is working (you never restart it yourself). " +
+        "After the restart you are woken with a note to verify your change. Web-only changes don't need it: bun run build is " +
+        "enough (open pages need a reload).",
     { reason: z.string().describe('One short line: what goes live, e.g. "permission switch for running tasks"') },
     async ({ reason }) => {
+      const why = oneLine(reason) || "server changes";
+      const wt = getTask(taskId).worktreeAt;
+      if (wt) return requestLive(taskId, wt.path, why); // no type-check: the live checkout lacks the change (the preflight checks it after the pull)
       const failed = await typeCheck();
       if (failed)
         return { content: [{ type: "text", text: `Nothing was requested: the server doesn't type-check. Fix it, commit, then call request_restart again.\n${failed}` }], isError: true };
-      const why = oneLine(reason) || "server changes";
       addRestartRequest(taskId, why);
       addEvent(taskId, { kind: "system", text: "Restart requested from the Dull agent" });
       for (const x of live.values()) settleAfterBackground(x);
-      let note = "";
-      try {
-        sendAgentMessage(coordinatorId(taskId), DULL_AGENT,
-          `Restart request: ${why}\n\n${restartStatusText(restartRequests(), db.tasks, db.agents)}\n\n` +
-          "Restart the server with restart_server when no task is working; the server messages you as soon as none is. " +
-          "Until then, wait, or ask the working tasks' coordinators to reach a safe point.", false);
-      } catch (e: any) {
-        note = ` (The message to the Dull agent failed: ${clip(oneLine(String(e.message ?? e)), 200)}. The request stands; it is told when no task is working.)`;
-      }
+      const note = askDullToRestart(taskId, `Restart request: ${why}`);
       return { content: [{ type: "text", text:
         "Requested. The Dull agent restarts the server at a safe moment, when no task is working (yours counts until your turn ends). " +
         "Commit your changes now if you haven't, then end your turn with one line; don't wait or poll (the task pauses for the " +
         `restart). After the restart you are woken with a note to verify your change.${note}` }] };
     },
     { alwaysLoad: true }); // never deferred: a coordinator that can't see it might restart the server by hand
+
+/** request_restart's message to the Dull agent (head = its first line); the tool text's tail when the message failed. */
+function askDullToRestart(taskId: string, head: string): string {
+  try {
+    sendAgentMessage(coordinatorId(taskId), DULL_AGENT,
+      `${head}\n\n${restartStatusText(restartRequests(), db.tasks, db.agents)}\n\n` +
+      "Restart the server with restart_server when no task is working; the server messages you as soon as none is. " +
+      "Until then, wait, or ask the working tasks' coordinators to reach a safe point.", false);
+    return "";
+  } catch (e: any) {
+    return ` (The message to the Dull agent failed: ${clip(oneLine(String(e.message ?? e)), 200)}. The request stands; it is told when no task is working.)`;
+  }
+}
+
+/** The task working in Dull's own checkout (projectPull.ts repoWorker) as "d-0174 \"title\"", or null. */
+const checkoutWorker = (root: string) => {
+  const t = repoWorker(root, db.tasks, db.projects, db.agents);
+  return t ? workerLabel(t) : null;
+};
+
+/**
+ * request_restart from a Dull task in its own worktree (owner, 2026-12-14; d-0174): its merged commit (autoPull.ts
+ * landedState) waits in Task.liveWait, and every boot that runs it wakes the task to verify (recover). The server's checkout
+ * can take main now (on main, or no task holds it: mainBlocker): a pull request too, so restart_server fast-forwards it first
+ * (autoPull.ts restartServer). Else wait-only: no request (starts aren't held), it goes live after the holder lands; also
+ * when the owner turned pulling off (autoPull.ts pullsOff, d-0197): it goes live once the owner updates Dull.
+ */
+async function requestLive(taskId: string, worktree: string, why: string) {
+  const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError } : {}) });
+  const s = await landedState(worktree);
+  if (s.state === "error") return text(`Nothing was requested: ${s.reason} Try again in a minute.`, true);
+  const sha = s.sha.slice(0, 7);
+  if (s.state === "unmerged")
+    return text(`Nothing was requested: your commit ${sha} isn't on origin/main yet. First ${landHow()}, then call request_restart again.`, true);
+  if (s.state === "live") {
+    dropRestartRequests([taskId]); // an earlier call's pull request: nothing left to restart for
+    if (getTask(taskId).liveWait) updateTask(taskId, (x) => { delete x.liveWait; });
+    return text(`Already live: the running server booted from a commit that holds your change (${sha}). Verify it now; no restart is needed.`);
+  }
+  updateTask(taskId, (x) => { x.liveWait = { sha: s.sha, reason: why, at: now() }; });
+  if (pullsOff()) { // the owner turned pulling off: restart_server wouldn't bring main in (autoPull.ts restartServer)
+    dropRestartRequests([taskId]);
+    addEvent(taskId, { kind: "system", text: `Merged ${sha} waits to go live: pulling updates is off on this Dull, so it waits for the owner to update it` });
+    return text("Recorded, not requested: pulling updates is off on this Dull (Settings › About, or DULL_AUTO_PULL=off), so the " +
+      "server's checkout doesn't take origin/main by itself. Your change goes live once the owner updates Dull, and you are " +
+      "woken after that restart to verify it. End your turn now with one line that tells the owner; don't wait or poll (the " +
+      "task pauses for the restart).");
+  }
+  const held = await mainBlocker(REPO_ROOT, checkoutWorker);
+  if (held) {
+    dropRestartRequests([taskId]); // an earlier call's pull request would hold new starts for a restart that can't bring it in
+    addEvent(taskId, { kind: "system", text: `Merged ${sha} waits to go live:${held.holder} works in the server's checkout on ${held.branch}` });
+    return text(`Recorded, not requested: ${held.holder} works in the server's checkout on ${held.branch}, so main can't go there now. ` +
+      "Your change goes live after that task lands and Dull moves the checkout back to main (auto-pull then restarts the server " +
+      "once no task is working), and you are woken after that restart to verify it. End your turn now with one line; don't wait " +
+      "or poll (the task pauses for the restart).");
+  }
+  addRestartRequest(taskId, why, s.sha);
+  addEvent(taskId, { kind: "system", text: `Restart requested from the Dull agent for merged ${sha} (the server's checkout goes to origin/main first)` });
+  for (const x of live.values()) settleAfterBackground(x);
+  const note = askDullToRestart(taskId, `Restart request: ${why} (a worktree task's merged commit ${sha}: restart_server fast-forwards ` +
+    "the server's checkout to origin/main first)");
+  return text("Requested. The Dull agent restarts the server at a safe moment, when no task is working; restart_server first " +
+    "fast-forwards the server's checkout to origin/main, which holds your change. End your turn now with one line; don't wait " +
+    `or poll (the task pauses for the restart). After the restart you are woken with a note to verify your change.${note}`);
+}
+
+/**
+ * Every coordinator: link a project to one of the owner's claude.ai Projects when the owner asks (owner, 2026-12-12: "I gave
+ * you the link, set it for me"; d-0172). Scoped in d-0197 (projects.ts coordinatorClaudeLink): the Project must be one the
+ * owner gave in this task's thread, only the task's own project's link can be cleared, a system row records the change,
+ * and sub-agents can't call it (guardHook). The project's tasks get it from their next session start (CLAUDE_PROJECT_UUID in `open`).
+ */
+const setClaudeProjectTool = (taskId: string) =>
+  tool("set_claude_project", "When the owner asks: link a Dull project to one of the owner's claude.ai Projects, or clear this " +
+    "task's project's link. The link must be one the owner gave in this task's thread. That project's tasks then read the " +
+    "Claude Project's instructions, docs and files (Claude Code's Projects tool) from their next session start; saves and " +
+    "deletes there ask the owner.",
+    {
+      project: z.string().describe("A Dull project id or name"),
+      link: z.string().describe('The claude.ai Project\'s link (https://claude.ai/project/<id>) or its id, as the owner gave it; "" clears it'),
+    },
+    async (a) => {
+      const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+      let p;
+      try { p = findProject(db.projects, a.project); } catch (e: any) { return fail(String(e?.message ?? e)); }
+      if (!p) return fail(`No project named "${clip(oneLine(a.project), 80)}".`);
+      const owner = ownerRows(taskId).map((e) => (e.event.kind === "user" ? e.event.text : ""));
+      const change = coordinatorClaudeLink(p, getTask(taskId).projectId, a.link, owner);
+      if ("refused" in change) return fail(change.refused);
+      try { updateProject(p, { claudeProject: change.uuid ?? "" }); } catch (e: any) { return fail(String(e?.message ?? e)); }
+      addEvent(taskId, { kind: "system", text: p.claudeProject
+        ? `Linked ${p.name} to the Claude Project ${claudeProjectUrl(p.claudeProject)}`
+        : `Cleared ${p.name}'s Claude Project link` });
+      return { content: [{ type: "text", text: p.claudeProject
+        ? `Linked ${p.name} to ${claudeProjectUrl(p.claudeProject)}. Its tasks get it from their next session start.`
+        : `${p.name} has no Claude Project now.` }] };
+    });
 
 /**
  * Every coordinator: deleting or editing a tool goes through the Dull agent, which asks the owner (owner, 2026-11-22;
@@ -1111,8 +1234,9 @@ const requestToolChangeTool = (taskId: string) =>
 // ---------- permission bridge ----------
 /**
  * Dull's own project (owner, 2026-11-26): every tool call goes through without a card except force pushes, deleting remote
- * branches, git that loses work, edits outside Dull's folders (shell writes into ~/.claude too), MCP calls one of the
- * owner's ask rules matched and asks the CLI says only a person may answer (autoApprove.ts); never in plan mode. The shell
+ * branches, git that loses work, edits outside Dull's folders (shell writes into ~/.claude too), saves and deletes in the
+ * linked claude.ai Project, MCP calls one of the owner's ask rules matched and asks the CLI says only a person may answer
+ * (autoApprove.ts); never in plan mode. The shell
  * folder and mode come from the guard hook (this PC only); else the task's folder and mode. Never throws: an error is a card.
  */
 function selfApproves(
@@ -1148,6 +1272,8 @@ function canUseTool(taskId: string): CanUseTool {
     const command = AS_BASH.has(toolName); // its input.command is what the server will run (service_start)
     const card = commandCards.get(opts.toolUseID); // a command approval (commandGate): always a card, every mode and project
     if (toolName.startsWith("mcp__dull__") && !command && !push && !card) return { behavior: "allow", updatedInput: input }; // the app's own progress tools
+    // the linked claude.ai Project's reads (d-0172), unless one of the owner's ask rules matched
+    if (projectsReads(toolName, input) && !askRuleMatched(opts)) return { behavior: "allow", updatedInput: input };
     const pairs: any[] = push && Array.isArray(input.pairs) ? input.pairs : [];
     const asBash = command ? { command: input.command } : push ? { command: `git push origin ${pairs.map((p) => `${p?.local}:${p?.remote}`).join(" ")}` } : null;
     if (!card && selfApproves(l, asBash ? "Bash" : toolName, asBash ?? input, opts)) return { behavior: "allow", updatedInput: input };
@@ -2499,9 +2625,12 @@ function open(
   // relayed by a runner LIMITS_MIN_RUNNER+).
   // CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: Claude Code's reminder after a while without visible text (a reply doesn't count),
   // retargeted so it never asks for a restated reply (ownerReplies.ts SILENT_TURN_REMINDER; relayed like compactEnv).
+  // CLAUDE_PROJECT_UUID: the project's linked claude.ai Project (Project.claudeProject, d-0172): Claude Code's Projects tool
+  // attaches to it and the session gets its instructions (relayed like compactEnv, by a runner 0.11.3+).
   // The extensions' env (SessionPlan.env): the guard expands $VARs from it too.
   const env: Record<string, string | undefined> = {
     ...envOf(baseEnv()), CLAUDE_CODE_ARTIFACT: "1", ...compactEnv(db.settings.contextReset), CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: SILENT_TURN_REMINDER,
+    ...(project?.claudeProject ? { CLAUDE_PROJECT_UUID: project.claudeProject } : {}),
   };
   const guardEnv = plans.some((p) => p.env) ? envOf(baseEnv()) : undefined;
   const planOptions = Object.assign({}, ...plans.map((p) => p.options ?? {})) as SessionPlan["options"];
@@ -3611,7 +3740,7 @@ function onMessage(l: Live, m: SDKMessage) {
         else delete t.awaiting;
         if (l.stopRequested) { if (!pausedByOwner(t)) t.status = "stopped"; } // an owner's Pause stays paused (a Stop after it wins)
         else if (ok) {
-          const end = turnEndStatus(t, restartPending());
+          const end = turnEndStatus(t, restartAhead(t));
           const agentsBusy = l.background.size > 0;
           const ownerWait = waitsOnOwner(t);
           if (replyGate) {
@@ -3788,7 +3917,7 @@ function settleSoon(l: Live) {
 function settleAfterBackground(l: Live) {
   const t = db.tasks.find((x) => x.id === l.taskId);
   if (!t || l.turnActive || t.status !== "running" || blockedOnOwner(t) || t.awaiting?.length || l.background.size || subAgentsBusy(t.id)) return;
-  const end = turnEndStatus(t, restartPending());
+  const end = turnEndStatus(t, restartAhead(t));
   if (holdsForBackground(end, false, l.bgTasks, waitsOnOwner(t))) {
     const text = waitText(l.bgTasks, false, []);
     const id = coordinatorId(t.id);
@@ -3865,8 +3994,11 @@ function markMissing(t: Task, missing: readonly OnIntegration[]) {
   t.integrationReportMissing = { ...t.integrationReportMissing, ...Object.fromEntries(missing.map((o) => [o.id, at])) };
 }
 
+/** A restart is pending, or `t`'s merged change waits for the one that brings it live (Task.liveWait): its turn end pauses for it. */
+const restartAhead = (t: Pick<Task, "liveWait">) => restartPending() || !!t.liveWait;
+
 /** A turn's end with nothing left to wait for: done, review or paused (progress.ts turnEndStatus), pausedFor with it. Mutates t. */
-function setTurnEnd(t: Task, end = turnEndStatus(t, restartPending())): TurnEnd["status"] {
+function setTurnEnd(t: Task, end = turnEndStatus(t, restartAhead(t))): TurnEnd["status"] {
   t.status = end.status;
   if (end.pausedFor) t.pausedFor = end.pausedFor;
   else delete t.pausedFor;
@@ -3897,10 +4029,26 @@ function markRunning(l: Live, coordinator: boolean) {
     updateTask(l.taskId, (x) => { x.status = "running"; });
 }
 
+/** How soon a session whose env changed (`Live.envStale`) closes once idle. */
+const ENV_STALE_CLOSE_MS = 5_000;
+
+/**
+ * A project's session env changed (its linked claude.ai Project, d-0172): a live process keeps the env it started with, so
+ * each of the project's live sessions closes at its next idle moment (the idle close's rules, after ENV_STALE_CLOSE_MS) and
+ * the next message resumes it with the new env.
+ */
+export function reopenProjectSessions(projectId: string) {
+  for (const l of live.values()) {
+    if (db.tasks.find((x) => x.id === l.taskId)?.projectId !== projectId) continue;
+    l.envStale = true;
+    if (!l.turnActive) armIdleTimer(l); // mid-turn: the turn's end arms it
+  }
+}
+
 function armIdleTimer(l: Live) {
   if (l.idleTimer) clearTimeout(l.idleTimer);
   const mins = db.settings.idleCloseMinutes;
-  if (mins <= 0) return;
+  if (mins <= 0 && !l.envStale) return;
   l.idleTimer = setTimeout(() => {
     l.idleTimer = null;
     if (l.background.size || subAgentsBusy(l.taskId)) return armIdleTimer(l); // closing the process would kill running background sub-agents
@@ -3908,7 +4056,7 @@ function armIdleTimer(l: Live) {
     if (!t || t.status === "running" || (t.status === "waiting" && blockedOnOwner(t)) || l.handoff) return;
     if (maybeHandoff(l, "idle")) return; // a big session: diary + confirm first; the handoff turn's end closes it
     l.input.close();
-  }, mins * 60_000);
+  }, l.envStale ? ENV_STALE_CLOSE_MS : mins * 60_000);
 }
 
 function bumpRoutineStat(t: Task, key: "done" | "failed") {
@@ -4330,9 +4478,14 @@ export function complete(taskId: string) {
  * that asked for the restart (request_restart) are woken too, also when their turn had ended, to verify their change
  * (not one the owner stopped), and so is every task that paused for the restart (Task.pausedFor). Rules: restart.ts bootWake.
  * Open question cards stay for the owner, detached; approvals and plans are asked again (restart.ts cardsAfterBoot).
+ * A task whose Task.liveWait commit is in `bootHead` (the commit this server booted from) is woken like a requester and
+ * its liveWait cleared, on any boot; one paused for the restart whose liveWait isn't met stays paused for it (only a row;
+ * queued when it holds server lines, d-0174).
+ * Returns the tasks woken for a met liveWait and whether auto-pull restarted (index.ts tells the Dull agent: liveMetText).
  */
-export function recover() {
+export function recover(bootHead: string | null = liveHead()): { liveMet: Task[]; byAutoPull: boolean } {
   const note = takeRestartNote();
+  const liveMet: Task[] = [];
   for (const t of db.tasks) {
     if (t.migration?.phase === "handover" || t.migration?.phase === "moving") { // its session is gone: it moves without a handover
       land(t, t.migration.sync ? "confirmed" : "direct", { pump: false });
@@ -4347,10 +4500,19 @@ export function recover() {
     const awaiting = (t.awaiting ?? []).filter((a) => !stale.includes(a));
     const fleets = awaiting.filter((a) => !!splitAwait(a));
     for (const a of fleets) addAsk(coordinatorId(t.id), a);
-    const fleetWait = fleets.every(waitsLive) && keepsFleetWait({ ...t, awaiting }, note, again !== false || subAgentsBusy(t.id));
-    const wake = fleetWait ? null : bootWake(t, note, again);
+    // its merged change (request_restart from its worktree) is in the commit this server booted from
+    const met = !!t.liveWait && !!bootHead && isAncestorSync(t.liveWait.sha, bootHead);
+    const fleetWait = !met && fleets.every(waitsLive) && keepsFleetWait({ ...t, awaiting }, note, again !== false || subAgentsBusy(t.id));
+    const wake = fleetWait ? null : bootWake(t, note, again, met);
     if (t.pending.length) t.pending = cardsAfterBoot(t.pending);
-    if (wake) {
+    if (met) delete t.liveWait; // also when it isn't woken (stopped, paused by the owner)
+    if (wake?.waits) { // paused for a restart that didn't bring its merged change: it stays paused for the one that does
+      // server lines held for the restart go in now (saveTask drops pausedFor); its turn end pauses again (restartAhead)
+      if (t.queuedMessages.length) t.status = "queued";
+      saveTask(t);
+      addEvent(t.id, { kind: "system", text: wake.row });
+    } else if (wake) {
+      if (met) liveMet.push(t);
       t.status = "queued";
       // the boot that migrated pre-Dull data: a resumed session still has the old tool names in its prompt
       if (wake.message) t.queuedMessages.unshift(preDullMigration ? `${wake.message} ${RENAMED_TOOLS}` : wake.message);
@@ -4370,26 +4532,38 @@ export function recover() {
       delete t.now;
       delete t.awaiting; // the other asks were in memory
     }
+    if (met && !wake) saveTask(t);
     if (settles(t)) armSettle(t.id); // a done task's worktree settle was in memory
   }
   syncAll(); // coordinators from tasks (all asleep now), sub-agents that were running -> asleep
   pumpQueue();
+  return { liveMet, byAutoPull: note?.by === "auto-pull" };
+}
+
+/**
+ * These requesters no longer wait for the pending restart (it was called off, or restart_server dropped their pull
+ * request): each paused for it only loses pausedFor and gets the server lines held for it. One with a Task.liveWait stays
+ * paused for the restart that brings its merged change live (d-0174).
+ */
+export function releaseFromRestart(taskIds: string[]) {
+  for (const t of db.tasks.filter((x) => taskIds.includes(x.id) && x.status === "paused" && x.pausedFor === "restart" && !x.liveWait)) {
+    const held = t.queuedMessages.slice(); // server lines held for the restart: nothing holds them now
+    updateTask(t.id, (x) => { delete x.pausedFor; x.queuedMessages = []; });
+    try { if (held.length) deliver(getTask(t.id), held.join("\n\n"), null); }
+    catch (e: any) { addEvent(t.id, { kind: "error", message: `Couldn't wake it: ${clip(oneLine(String(e?.message ?? e)), 300)}` }); }
+  }
 }
 
 /**
  * The pending server restart was called off (restart_server's preflight failed, or cancel_restart; the requests are
  * cleared already): tasks paused for it stop waiting. A requester only loses pausedFor (it stays paused; its row and the
- * Dull agent's message tell it why); any other gets a row and a hidden message that wakes it to carry on.
+ * Dull agent's message tell it why); any other gets a row and a hidden message that wakes it to carry on. A task with a
+ * Task.liveWait keeps waiting, paused for the restart that brings its merged change live (d-0174).
  */
 export function restartCalledOff(why: string, requesterIds: string[]) {
+  releaseFromRestart(requesterIds);
   for (const t of db.tasks.filter((x) => x.status === "paused" && x.pausedFor === "restart")) {
-    if (requesterIds.includes(t.id)) {
-      const held = t.queuedMessages.slice(); // server lines held for the restart: nothing holds them now
-      updateTask(t.id, (x) => { delete x.pausedFor; x.queuedMessages = []; });
-      try { if (held.length) deliver(getTask(t.id), held.join("\n\n"), null); }
-      catch (e: any) { addEvent(t.id, { kind: "error", message: `Couldn't wake it: ${clip(oneLine(String(e?.message ?? e)), 300)}` }); }
-      continue;
-    }
+    if (requesterIds.includes(t.id) || t.liveWait) continue; // a liveWait waits for the restart that brings its change (d-0174)
     addEvent(t.id, { kind: "system", text: "The server restart was called off. Carrying on." });
     try {
       deliver(t, `The server restart you paused for was called off (${why}). Carry on where you left off.`, null);

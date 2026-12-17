@@ -6,9 +6,10 @@ import path from "node:path";
 import type { Project, ProjectKind, StoredInspection } from "../../shared/types.ts";
 import { LOCAL_MACHINE } from "../../shared/runner.ts";
 import { defaultMachine, folderOn, taskMachine } from "../../shared/folders.ts";
+import { claudeProjectId } from "../../shared/projects.ts";
 import { db, isPullEvery, saveProject, saveTask } from "./store.ts";
 import { isSelfProject } from "./seed.ts";
-import { pumpQueue } from "./agent.ts";
+import { pumpQueue, reopenProjectSessions } from "./agent.ts";
 import { findMachine, machineFolder, machineName } from "./machines.ts";
 import { badRequest, newId, now, pick } from "./util.ts";
 
@@ -120,19 +121,47 @@ export function machineCheckOf(raw: unknown): string | undefined {
   return s || undefined;
 }
 
+/** Project.claudeProject from a request (d-0172): a claude.ai project link or bare uuid -> the uuid; "" / null = none (undefined). */
+export function claudeProjectOf(raw: unknown): string | undefined {
+  if (raw === null || (typeof raw === "string" && !raw.trim())) return undefined;
+  const id = typeof raw === "string" ? claudeProjectId(raw) : null;
+  if (!id) throw badRequest('claudeProject must be a claude.ai project link (https://claude.ai/project/<id>), or "" to clear it.');
+  return id;
+}
+
 /**
- * PATCH /api/projects/:id, and the Dull agent's set_project_folder / set_project_pull / set_project_check: name,
- * description, exclusive, kind, defaultRoutineId, path (this PC's folder), machinePaths (merged per machine), autoPull
- * { every } and machineCheck ("" / null clears it; the rest stays the server's). 400 (nothing saved) when no folder is
- * left, for Dull's own project, when a computer whose folder goes or changes has a running / waiting / queued task of the
- * project, or for a pull without a folder on this PC. Drafts on a computer that lost its folder move to the project's
+ * A coordinator's set_claude_project (d-0172, scoped in d-0197's audit): the uuid to store (null clears it) or why not.
+ * Linking, any project: the Project's uuid must be in one of the owner's messages on the calling task (ownerTexts), so an
+ * agent can't link a Project of its own choosing. Clearing: the task's own project only (another one's in Edit project).
+ */
+export function coordinatorClaudeLink(p: Pick<Project, "id" | "name">, taskProjectId: string | null, link: string,
+  ownerTexts: readonly string[]): { uuid: string | null } | { refused: string } {
+  if (!link.trim()) {
+    return p.id === taskProjectId ? { uuid: null }
+      : { refused: `Only this task's own project's link can be cleared here; the owner clears ${p.name}'s in Edit project.` };
+  }
+  const uuid = claudeProjectId(link);
+  if (!uuid) return { refused: 'Not a claude.ai Project link (https://claude.ai/project/<id>) or id; "" clears the link.' };
+  if (!ownerTexts.some((t) => t.toLowerCase().includes(uuid)))
+    return { refused: "The owner has to give this Project's link in this task's thread: ask them to paste it there, then call again." };
+  return { uuid };
+}
+
+/**
+ * PATCH /api/projects/:id, and the Dull agent's set_project_folder / set_project_pull / set_project_check /
+ * set_claude_project: name, description, exclusive, kind, defaultRoutineId, path (this PC's folder), machinePaths (merged
+ * per machine), autoPull { every }, machineCheck and claudeProject ("" / null clears either; the rest stays the
+ * server's). 400 (nothing saved) when no folder is left, for Dull's own project, when a computer whose folder goes or
+ * changes has a running / waiting / queued task of the project, for a pull without a folder on this PC, or for a
+ * claudeProject that is no claude.ai project link. Drafts on a computer that lost its folder move to the project's
  * default one.
  */
 export function updateProject(p: Project, body: unknown): Project {
-  const { path: newPath, machinePaths: newPaths, autoPull, machineCheck, ...b } =
-    pick<Project>(body, ["name", "description", "exclusive", "kind", "path", "machinePaths", "defaultRoutineId", "autoPull", "machineCheck"]);
+  const { path: newPath, machinePaths: newPaths, autoPull, machineCheck, claudeProject, ...b } = pick<Project>(body,
+    ["name", "description", "exclusive", "kind", "path", "machinePaths", "defaultRoutineId", "autoPull", "machineCheck", "claudeProject"]);
   if (b.kind && !KINDS.includes(b.kind)) throw badRequest("Unknown kind.");
   const check = machineCheck !== undefined ? machineCheckOf(machineCheck) : p.machineCheck;
+  const linked = claudeProject !== undefined ? claudeProjectOf(claudeProject) : p.claudeProject;
   if (b.defaultRoutineId !== undefined) b.defaultRoutineId = defaultRoutine(b.defaultRoutineId);
   if (autoPull !== undefined && isSelfProject(p)) throw badRequest("Dull's own pull setting is in Settings › About.");
   if (autoPull !== undefined && !isPullEvery(autoPull?.every)) throw badRequest('autoPull.every must be "hourly", "2h", "12h", "daily" or "never".');
@@ -158,8 +187,12 @@ export function updateProject(p: Project, body: unknown): Project {
   else delete p.machinePaths;
   if (check) p.machineCheck = check;
   else delete p.machineCheck;
+  const relinked = (linked ?? undefined) !== p.claudeProject;
+  if (linked) p.claudeProject = linked;
+  else delete p.claudeProject;
   Object.assign(p, b);
   saveProject(p);
+  if (relinked) reopenProjectSessions(p.id); // live sessions keep their start env: they reopen when idle (d-0172)
   // drafts on a computer that lost its folder move to the project's default one
   for (const t of db.tasks.filter((t) => t.projectId === p.id && t.status === "draft" && !folderOn(p, taskMachine(t)))) {
     t.machineId = taskMachineOf(p, undefined);

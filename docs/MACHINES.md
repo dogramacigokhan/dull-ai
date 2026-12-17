@@ -50,11 +50,14 @@ separate standard macOS user; the owner replaced that on 2026-11-14: the runner 
   result; a Mac task's prompt lists only tools found on the Mac (with the Mac path), and only those get auto-approve rules.
 - **Not on a remote machine in v1:** no-project (folder) tasks, project Inspect, plan-usage meters (rate-limit events from
   the Mac are not merged into this PC's usage; the limit check below reads its meters only to clear its limit), process
-  attribution on the System page.
+  attribution on the System page, Claude accounts (`docs/guide/claude-accounts.md`: a paired machine keeps its own single
+  login; its tasks show no account controls and every account request for them is refused).
 - **Its own plan limit** (d-0132; the check needs runner 0.11.0+, `USAGE_MIN_RUNNER`): a turn there that stops at that
-  login's plan limit holds the task instead of failing the turn, as on this PC. `Machine.limit { until, at, window }`
+  login's plan limit holds the task instead of failing the turn, as on this PC with one account, and never switches
+  accounts. `Machine.limit { until, at, window }`
   (the CLI's reset, else a few minutes ahead; persisted, `machine` SSE), the row "Mac reached its usage limit · resets
-  …", the task queued with `limitWait.machineId` ("Held by Mac's usage limit · checking every minute · resets …"), one
+  …", the task queued with `limitWait.machineId` ("Held by Mac's usage limit · checking every minute · resets …"; an
+  account's wait on this PC has `limitWait.loginKey` = the account's id instead), one
   Needs-you push per machine episode. The mark clears and its held tasks resume
   with the limit note when a request there goes through (an allowed rate_limit_event on the refused window, any window when
   it is unknown), the reset passes, the owner's Resume now runs it (refused while the limit holds: held again), or the limit
@@ -418,7 +421,7 @@ once per limit episode to update itself, its tasks wait for the reset or Resume 
   `usage` frames, `runner/src/usage.ts` `readUsage`; server agent.ts `limitHit` (remote branch), `planGate`,
   `requestWent` / `machineRateLimit`, `limitCheck.ts` (`tickMachines`, `readMachine`), `machines.ts` `requestUsage` /
   `setMachineLimit`. Unit-tested (`planLimit.test.ts`, `machines.test.ts`); e2e: the `limits` group's paired-machine
-  case (held, Resume now refused again, the stand-in runner's meters clear it: `DULL_E2E_USAGE_URL`).
+  case (held without a switch, Resume now refused again, the stand-in runner's meters clear it: `DULL_E2E_USAGE_URL`).
 
 ## 9. Must-haves → where they hold
 | Must-have | Holds by |

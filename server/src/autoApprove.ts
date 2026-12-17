@@ -1,13 +1,15 @@
 // Dull's own project (owner, 2026-11-26; PRODUCT §23): every tool call goes through without a card except force pushes,
 // deleting remote branches, git that loses unpushed or uncommitted work, edits outside Dull's folders (e.g. ~/.claude,
 // also shell writes into it), changing a GitHub repo's visibility, the publish tool's writes to GitHub (2026-12-11),
-// questions and plans, and MCP calls one of the owner's ask rules matched (posting as him).
+// saves and deletes in the linked claude.ai Project (2026-12-12, d-0172), running Claude Code itself (d-0197: a nested
+// session skips Dull's guard), questions and plans, and MCP calls one of the owner's ask rules matched (posting as him).
 // Bash and PowerShell get the same check. Pure apart from fs reads: a shell command it can't read keeps the card when it
-// mentions git or gh, and it never throws.
+// mentions git, gh or claude, and it never throws.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { folderOn, taskFolder, taskMachine } from "../../shared/folders.ts";
+import { projectsWrites } from "../../shared/runner.ts";
 import type { Project, Task } from "../../shared/types.ts";
 
 const realpath = (d: string) => {
@@ -66,6 +68,7 @@ export function autoApproves(
     if (SHELL_TOOLS.has(toolName)) {
       return typeof command === "string" && !keepsCard(command, { ps: toolName === "PowerShell", cwd, home, root: command });
     }
+    if (projectsWrites(toolName, input)) return false; // the owner's claude.ai Project: outside Dull's folders (d-0172)
     return !(opts.askRule && toolName.startsWith("mcp__"));
   } catch {
     return typeof command === "string" && !MENTIONS.test(command);
@@ -93,7 +96,7 @@ const UNSURE = new Error("unsure");
 const unsure = (): never => {
   throw UNSURE;
 };
-const MENTIONS = /\b(git|gh)\b/i;
+const MENTIONS = /\b(git|gh|claude)\b/i;
 
 /** A word after quote removal. dynamic: it holds an expansion or substitution ($x, $( ), `...`), so its value is unknown. */
 type Word = { text: string; dynamic: boolean };
@@ -104,8 +107,8 @@ type Shell = { ps: boolean; cwd: string; home: string; root: string };
 
 /**
  * Whether a shell command keeps its card: a git or gh call in it force pushes, deletes a remote branch, loses work or
- * changes a repo's visibility, it runs the publish tool to write to GitHub, it writes into ~/.claude, or it can't be read
- * and mentions git or gh. depth: how deep in re-read `sh -c` / eval scripts.
+ * changes a repo's visibility, it runs the publish tool to write to GitHub, it runs Claude Code, it writes into ~/.claude,
+ * or it can't be read and mentions git, gh or claude. depth: how deep in re-read `sh -c` / eval scripts.
  */
 function keepsCard(cmd: string, sh: Shell, depth = 0): boolean {
   if (depth > 3) return MENTIONS.test(cmd);
@@ -423,10 +426,22 @@ const PS_WRITES_ALL = new Set([
 ]);
 const PS_WRITES_DEST = new Set(["copy-item", "cpi", "copy"]);
 const program = (w: Word) => (w.text.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.exe$/, "");
+// The Claude Code CLI run as a command (d-0197 audit): a nested session has no Dull guard hook, so its tools (the linked
+// claude.ai Project's saves and deletes among them) would skip the cards. By any path, as a Windows shim, or by npm's
+// package name with a version; npx / bunx / pnpx and npm / pnpm / yarn / bun exec, x or dlx with it among their arguments.
+const CLAUDE_CLI = /^(claude|claude-code)(@[^\s/]*)?(\.(cmd|bat|ps1))?$/;
+const isClaude = (w: Word) => CLAUDE_CLI.test(program(w));
+const PKG_RUNNERS = new Set(["npx", "bunx", "pnpx"]);
+const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PKG_EXEC = new Set(["exec", "x", "dlx"]);
+/** A claude call keeps the card unless it only prints the version or the help. */
+const claudeKeeps = (args: Word[]) => !(args.length === 1 && ["--version", "-v", "--help", "-h"].includes(args[0].text));
+const runsClaude = (name: string, args: Word[]) =>
+  (PKG_RUNNERS.has(name) || (PKG_MANAGERS.has(name) && PKG_EXEC.has(args[0]?.text ?? ""))) && args.some(isClaude);
 const runs = (w: Word) => {
   const name = program(w);
   return name === "git" || name === "gh" || name === "bun" || EVALS.has(name) || SHELLS.has(name) || WRITES_ALL.has(name) ||
-    WRITES_DEST.has(name);
+    WRITES_DEST.has(name) || isClaude(w);
 };
 // The publish tool (scripts/publish-public.mts) run to push, create the repo, replace its history or register a write
 // deploy key (the script named by any path, run by bun or itself); plain runs, --review-only and --lock pass.
@@ -447,6 +462,8 @@ function callKeeps({ words, writes }: Cmd, sh: Shell, depth: number): boolean {
   const name = program(cmd);
   if (name === "git") return gitKeeps(args, sh);
   if (name === "gh") return ghKeeps(args);
+  if (isClaude(cmd)) return claudeKeeps(args);
+  if (runsClaude(name, args)) return true;
   if (name === "bun" || PUBLISH_TOOL.test(name)) return publishKeeps(words.slice(k));
   if (EVALS.has(name)) return keepsCard(args.map((w) => w.text).join(" "), { ...sh, ps: name !== "eval" }, depth + 1);
   if (CDS.has(name)) {
@@ -491,7 +508,7 @@ function writesClaude(name: string, dest: boolean, args: Word[], sh: Shell): boo
 
 /**
  * A shell run from a shell: `sh -c` / `pwsh -Command` scripts are read too; one with no script (fed by a pipe, a heredoc
- * or a here-string) keeps the card when the whole command mentions git or gh.
+ * or a here-string) keeps the card when the whole command mentions git, gh or claude.
  */
 function shellKeeps(name: string, args: Word[], sh: Shell, depth: number): boolean {
   if (name === "pwsh" || name === "powershell") {

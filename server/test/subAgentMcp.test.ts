@@ -1,7 +1,8 @@
 // Lean sub-agents (d-0120): which MCP servers a coordinator's sub-agents start without.
+// Also the coordinator-only Dull tools a sub-agent is refused (agent.ts coordinatorOnly).
 import { describe, expect, it } from "vitest";
 import { DEFAULT_MODELS } from "../src/store.ts";
-import { subAgents } from "../src/agent.ts";
+import { coordinatorOnly, subAgents } from "../src/agent.ts";
 import { PAGE_TOOLS } from "../src/subAgentMcp.ts";
 import { mcpToolPrefix, subAgentMcpDenials } from "../src/subAgentMcp.ts";
 
@@ -59,5 +60,15 @@ describe("subAgents", () => {
   it("no role gets the page tools, even with no MCP denials", () => {
     const a = subAgents(DEFAULT_MODELS);
     for (const role of ["coder", "researcher", "mechanic"]) expect(a[role]!.disallowedTools).toEqual(expect.arrayContaining(["Artifact", "ArtifactComments", "ArtifactData"]));
+  });
+});
+
+describe("coordinatorOnly (guardHook: Dull tools a sub-agent of any type is refused)", () => {
+  it("refuses services, push_branches, update_runner, reply and set_claude_project to sub-agents only", () => {
+    for (const t of ["service_start", "service_stop", "push_branches", "update_runner", "reply", "set_claude_project"]) {
+      expect(coordinatorOnly(`mcp__dull__${t}`, "a1")).toMatch(/^Only the coordinator/);
+      expect(coordinatorOnly(`mcp__dull__${t}`, undefined)).toBeNull();
+    }
+    for (const t of ["mcp__dull__report_progress", "mcp__dull__toString", "mcp__other__reply", "Bash"]) expect(coordinatorOnly(t, "a1")).toBeNull();
   });
 });

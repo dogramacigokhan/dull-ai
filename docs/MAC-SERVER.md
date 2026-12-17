@@ -5,8 +5,10 @@ with any other Dull install. (To pair a Mac with a Dull server on another comput
 
 ## Needs
 - [Bun](https://bun.sh) 1.3 or later (`curl -fsSL https://bun.sh/install | bash`) and git.
-- Claude Code logged in on the Mac (`claude`, then `/login`): Dull's agents use that login. Or set `ANTHROPIC_API_KEY`
-  in the server's environment.
+- Claude Code logged in on the Mac (`claude`, then `/login`): Dull's agents use that login, Dull's **Main** Claude
+  account. Or set `ANTHROPIC_API_KEY` in the server's environment. More logins can be added later in Settings › Claude
+  accounts, each in its own config folder and logged in once from Terminal (`docs/guide/claude-accounts.md`); an API key
+  or token in the server's environment stays Main's only.
 
 ## Install and start
 ```sh
@@ -79,6 +81,10 @@ everything else):
 `<repo>` = the clone's absolute path (e.g. `$HOME/Projects/Dull`). On Windows, write it with forward slashes
 (`C:/Users/me/dull`) or doubled backslashes: single backslashes make `settings.json` invalid JSON. Keep credential
 files under `~/creds`; any `creds/` folder is protected.
+
+An extra Claude account's folder (Settings › Claude accounts) links the global `~/.claude/settings.json`, so the hook
+covers its sessions too, and Dull adds that folder's login files (`.credentials.json`, `.claude.json`) to the guard's
+protected paths. They stay there when you remove the account: its folder, with that login, stays too.
 
 ## What a fresh install holds
 Only the Dull project itself (so Dull can be developed from Dull) and the starter routines. Add your projects in

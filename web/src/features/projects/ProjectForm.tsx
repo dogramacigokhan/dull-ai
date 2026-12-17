@@ -1,5 +1,6 @@
+import { claudeProjectId, claudeProjectUrl } from "@shared/projects";
 import type { Machine, Project, ProjectKind, PullEvery, Routine } from "@shared/types";
-import { Check, FolderInput, Plus, ScanSearch, TriangleAlert } from "lucide-react";
+import { Check, ExternalLink, FolderInput, Plus, ScanSearch, TriangleAlert, X } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Field, NativeSelect } from "@/components/Field";
@@ -145,6 +146,76 @@ function PullField({
           </option>
         ))}
       </NativeSelect>
+    </Field>
+  );
+}
+
+const CLAUDE_PROJECT_HINT = "Tasks in this project can read its instructions, docs and files.";
+
+/**
+ * Edit › Claude Project (d-0172): the owner's claude.ai Project, pasted as its link; Save stores its id, Clear unlinks it.
+ * saved: Project.claudeProject (the id), for the "Linked" mark.
+ */
+function ClaudeProjectField({
+  id,
+  value,
+  saved,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  saved: string | undefined;
+  onChange: (value: string) => void;
+}) {
+  const uuid = claudeProjectId(value);
+  const bad = Boolean(value.trim()) && !uuid;
+  return (
+    <Field
+      label="Claude Project"
+      htmlFor={id}
+      optional
+      hint={
+        bad ? (
+          <span className="text-red-ink">Paste a claude.ai project link</span>
+        ) : uuid && uuid === saved ? (
+          <>
+            <span className="font-[550] text-green-ink">Linked.</span> {CLAUDE_PROJECT_HINT}
+          </>
+        ) : (
+          CLAUDE_PROJECT_HINT
+        )
+      }
+    >
+      <div className="flex gap-2">
+        <Input
+          id={id}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="https://claude.ai/project/…"
+          spellCheck={false}
+          autoComplete="off"
+          aria-invalid={bad || undefined}
+          className="font-mono text-[13px]"
+        />
+        {uuid && (
+          <Button asChild className="min-h-11">
+            <a href={claudeProjectUrl(uuid)} target="_blank" rel="noopener noreferrer">
+              <ExternalLink aria-hidden />
+              Open
+            </a>
+          </Button>
+        )}
+        {value && (
+          <Button
+            size="icon"
+            className="size-11"
+            aria-label="Clear the Claude Project"
+            onClick={() => onChange("")}
+          >
+            <X aria-hidden />
+          </Button>
+        )}
+      </div>
     </Field>
   );
 }
@@ -403,8 +474,8 @@ function AddProjectForm({ onDone }: { onDone: () => void }) {
 }
 
 /**
- * Edit a project's name, kind, folders, description, default routine, pull updates, machine check and exclusive flag;
- * remove it.
+ * Edit a project's name, kind, folders, description, default routine, pull updates, machine check, Claude Project and
+ * exclusive flag; remove it.
  */
 export function EditProjectPanel({
   project,
@@ -455,6 +526,7 @@ function EditProjectForm({
   const savedEvery = project.autoPull?.every ?? "never";
   const [every, setEvery] = useState<PullEvery>(savedEvery);
   const [check, setCheck] = useState(project.machineCheck ?? "");
+  const [claude, setClaude] = useState(project.claudeProject ? claudeProjectUrl(project.claudeProject) : "");
   const [confirmRemove, setConfirmRemove] = useState(false);
   const update = useUpdateProject(project.id);
   const remove = useDeleteProject(project.id);
@@ -468,13 +540,18 @@ function EditProjectForm({
   const pullChanged = !project.self && Boolean(path.trim()) && every !== savedEvery;
   // "" clears it; the Dull project has none
   const checkChanged = !project.self && check.trim() !== (project.machineCheck ?? "");
+  // a link that isn't a claude.ai project's holds Save (the field says why); "" unlinks it
+  const claudeId = claudeProjectId(claude);
+  const claudeBad = Boolean(claude.trim()) && !claudeId;
+  const claudeChanged = !claudeBad && (claudeId ?? undefined) !== project.claudeProject;
+  const canSave = Boolean(name.trim()) && hasFolder && !claudeBad;
 
   return (
     <form
       className="flex flex-col gap-5"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!name.trim() || !hasFolder || update.isPending) return;
+        if (!canSave || update.isPending) return;
         update.mutate(
           {
             name: name.trim(),
@@ -486,6 +563,7 @@ function EditProjectForm({
             ...(Object.keys(changedPaths).length ? { machinePaths: changedPaths } : {}),
             ...(pullChanged ? { autoPull: { every } } : {}),
             ...(checkChanged ? { machineCheck: check.trim() } : {}),
+            ...(claudeChanged ? { claudeProject: claudeId ?? "" } : {}),
           },
           { onSuccess: onDone },
         );
@@ -564,6 +642,12 @@ function EditProjectForm({
           />
         </Field>
       )}
+      <ClaudeProjectField
+        id={`${id}-claude`}
+        value={claude}
+        saved={project.claudeProject}
+        onChange={setClaude}
+      />
       <ExclusiveRow id={`${id}-excl`} checked={exclusive} onChange={setExclusive} />
       <div className="flex flex-wrap items-center gap-3">
         <Button
@@ -584,7 +668,7 @@ function EditProjectForm({
         <Button variant="ghost" onClick={onDone}>
           Cancel
         </Button>
-        <Button type="submit" variant="primary" disabled={!name.trim() || !hasFolder || update.isPending}>
+        <Button type="submit" variant="primary" disabled={!canSave || update.isPending}>
           Save
         </Button>
       </div>

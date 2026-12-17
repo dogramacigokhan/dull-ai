@@ -5,7 +5,9 @@ grep the name and read only that function, never agent.ts whole; a change that m
 function updates the map in the same commit), `docs/DESIGN.md` (design rules, routes, component map),
 `docs/INTEGRATIONS.md` (the adapter protocol for other AI tools), `docs/RUNNER.md` (paired computers),
 `docs/MACHINES.md` (the runner's design), `docs/NESTED.md` and `docs/PARALLEL.md` (routine internals),
-`docs/guide/` (the setup guides the app shows behind its "?" buttons). Web work: load the `react-dev` skill
+`docs/guide/` (the setup guides the app shows behind its "?" buttons), `docs/EXTENSIONS.md` (features in their own
+folders) and `server/src/extensions/accounts/docs/` (the Claude accounts extension: `CODEMAP.md` for its code,
+`DESIGN.md` for its screens). Web work: load the `react-dev` skill
 (`.claude/skills/react-dev/`). Comments and docs citing `PRODUCT §NN`, HANDOFF, PLAN or an "owner, <date>" decision
 point to the author's private planning notes, which aren't published: the code and these docs are the reference.
 

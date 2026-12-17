@@ -1,6 +1,7 @@
 // Dull's own project: every tool call goes through without a card except force pushes, deleting remote branches, git that
-// loses work, edits outside Dull's folders, repo visibility changes, the publish tool's writes to GitHub and MCP tools the
-// owner's ask rules match (owner, 2026-11-26; autoApprove.ts).
+// loses work, edits outside Dull's folders, repo visibility changes, the publish tool's writes to GitHub, saves and deletes
+// in the linked claude.ai Project, running Claude Code itself (d-0197) and MCP tools the owner's ask rules match (owner,
+// 2026-11-26; autoApprove.ts).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -227,6 +228,12 @@ describe("autoApproves: other tools", () => {
     expect(call("Edit", { file_path: path.join(ROOT, "CLAUDE.md") }, { askRule: true })).toBe(true);
   });
 
+  it("a save or delete in the linked claude.ai Project keeps its card; its reads pass (d-0172)", () => {
+    expect(call("Projects", { method: "project_write", path: "notes.md", content: "x" })).toBe(false);
+    expect(call("Projects", { method: "project_delete", path: "notes.md" })).toBe(false);
+    expect(call("Projects", { method: "project_read", path: "notes.md" })).toBe(true);
+  });
+
   it("passes nothing without roots (another project, plan mode)", () => {
     const none = (tool: string, input: Record<string, unknown>) => autoApproves(tool, input, [], ROOT, { home: HOME });
     expect(none("Bash", { command: "git status" })).toBe(false);
@@ -367,6 +374,54 @@ describe("autoApproves: repo visibility and the publish tool", () => {
     "bun run test -- publishPublic",
     "bun scripts/land-pr.mts --title x --body-file pr.md",
     "grep -n -- --push scripts/publish-public.mts",
+  ])("passes %s", (c) => expect(bash(c)).toBe(true));
+});
+
+describe("autoApproves: Claude Code itself (d-0197: a nested session skips Dull's guard)", () => {
+  const pwsh = (command: string) => call("PowerShell", { command });
+
+  it.each([
+    'claude -p "use the Projects tool: project_write x"',
+    "claude",
+    "cd /tmp && claude -p x",
+    "echo hi; claude -p x",
+    "true || claude -p x",
+    "echo x | claude -p",
+    'echo "$(claude -p x)"',
+    "echo `claude -p x`",
+    "/usr/local/bin/claude -p x",
+    "~/.local/bin/claude --dangerously-skip-permissions -p x",
+    "npx claude -p x",
+    "npx -y @anthropic-ai/claude-code@latest -p x",
+    "bunx @anthropic-ai/claude-code -p x",
+    "bun x claude -p x",
+    "npm exec -- claude -p x",
+    "env FOO=1 claude -p x",
+    "nohup claude -p x > /dev/null 2>&1 &",
+    "timeout 600 claude -p x",
+    "sh -c 'claude -p x'",
+    "bash <<'EOF'\nclaude -p x\nEOF",
+    'echo ${X:-$(claude -p x)}',
+  ])("asks for %s", (c) => expect(bash(c)).toBe(false));
+
+  it.each([
+    "& claude -p x",
+    "& 'C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd' -p x",
+    "claude.exe -p x",
+    "$r = claude -p x",
+  ])("asks for PowerShell %s", (c) => expect(pwsh(c)).toBe(false));
+
+  it.each([
+    "grep -rn claude server/src",
+    "cat ~/.claude/settings.json",
+    "ls ~/.claude/projects",
+    'echo "run claude -p later"',
+    "which claude",
+    "claude --version",
+    "claude -h",
+    "npx vitest run claudeLogin",
+    "bun run test -- claudeLogin",
+    "git log --grep claude",
   ])("passes %s", (c) => expect(bash(c)).toBe(true));
 });
 

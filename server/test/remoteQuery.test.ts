@@ -41,7 +41,7 @@ describe("remoteOptions", () => {
   });
   it("limits (a runner that relays them): only the relayed env keys, and every hook event with callbacks but PreToolUse", () => {
     const cb: HookCallback = async () => ({});
-    const relayed = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi." };
+    const relayed = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "45", CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: "Hi.", CLAUDE_PROJECT_UUID: "0b5e7c1a-2d3f-4a6b-8c9d-0e1f2a3b4c5d" };
     const o = {
       cwd: "/x",
       env: { ...relayed, SECRET_TOKEN: "x", PATH: "/bin" },

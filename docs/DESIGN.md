@@ -14,6 +14,8 @@ screens and components, and records the owner's design rules and feedback so the
 - Mentions below of a mock page (`builds.html`, `nested.html`) or "not in the mock" are history: they say where a
   design was first agreed.
 - Data shapes come from `shared/types.ts` (the contract), never from sample data.
+- An extension keeps its design notes beside its code: the Claude accounts' routes, screens and UI rule are in
+  `server/src/extensions/accounts/docs/DESIGN.md`.
 
 ## 2. Screens → routes
 | Screen (retired mock page) | React route | Notes |

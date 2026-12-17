@@ -1,17 +1,19 @@
 // Projects (projects.ts): adding one (POST /api/projects and the Dull agent's create_project) with its defaults and
 // folder checks; updates (PATCH /api/projects/:id and set_project_folder): a folder per computer merged per machine, the check against active tasks on a computer whose folder changes, drafts following the
-// folders, Dull's own project. Runs against a temp data dir (vitest.config.ts).
+// folders, Dull's own project, the linked claude.ai Project (and what a coordinator may link or clear). Runs against a temp
+// data dir (vitest.config.ts).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { Machine, Project, Task, TaskStatus } from "../../shared/types.ts";
 import { db, saveTask } from "../src/store.ts";
-import { pumpQueue } from "../src/agent.ts";
-import { createProject, updateProject } from "../src/projects.ts";
+import { pumpQueue, reopenProjectSessions } from "../src/agent.ts";
+import { coordinatorClaudeLink, createProject, updateProject } from "../src/projects.ts";
+import { claudeProjectId } from "../../shared/projects.ts";
 import { SELF_ROOT } from "../src/seed.ts";
 
-vi.mock("../src/agent.ts", () => ({ pumpQueue: vi.fn() }));
+vi.mock("../src/agent.ts", () => ({ pumpQueue: vi.fn(), reopenProjectSessions: vi.fn() }));
 
 const pcDir = fs.mkdtempSync(path.join(os.tmpdir(), "dull-project-")).replace(/\\/g, "/");
 db.machines.push({ id: "m_mac", name: "Mac", roots: ["/Users/me/Projects"] } as Machine);
@@ -105,6 +107,33 @@ describe("updateProject", () => {
     expect("machineCheck" in p).toBe(false);
   });
 
+  it("claudeProject: a claude.ai project link or bare uuid, stored as the lower-case uuid; anything else 400; \"\" / null clears (d-0172)", () => {
+    const uuid = "0b5e7c1a-2d3f-4a6b-8c9d-0e1f2a3b4c5d";
+    expect(claudeProjectId(` https://claude.ai/project/${uuid.toUpperCase()} `)).toBe(uuid);
+    expect(claudeProjectId(`claude.ai/project/${uuid}/chat?x=1`)).toBe(uuid);
+    expect(claudeProjectId(uuid)).toBe(uuid);
+    for (const bad of ["", "nope", `https://example.com/project/${uuid}`, `https://claude.ai/chat/${uuid}`, `${uuid}x`, `https://claude.ai/project/${uuid}x`])
+      expect(claudeProjectId(bad)).toBeNull();
+    const p = project({ path: fs.mkdtempSync(path.join(os.tmpdir(), "dull-project-")).replace(/\\/g, "/") });
+    vi.mocked(reopenProjectSessions).mockClear();
+    updateProject(p, { claudeProject: `https://claude.ai/project/${uuid}` });
+    expect(p.claudeProject).toBe(uuid);
+    expect(reopenProjectSessions).toHaveBeenCalledWith(p.id); // live sessions keep their start env
+    updateProject(p, { description: "x" });
+    updateProject(p, { claudeProject: uuid });
+    expect(p.claudeProject).toBe(uuid);
+    expect(reopenProjectSessions).toHaveBeenCalledTimes(1);
+    expect(() => updateProject(p, { claudeProject: "https://claude.ai/chat/abc" })).toThrow(/claude.ai project link/);
+    expect(() => updateProject(p, { claudeProject: 5 })).toThrow(/claude.ai project link/);
+    expect(p.claudeProject).toBe(uuid);
+    updateProject(p, { claudeProject: "" });
+    expect("claudeProject" in p).toBe(false);
+    expect(reopenProjectSessions).toHaveBeenCalledTimes(2);
+    updateProject(p, { claudeProject: uuid });
+    updateProject(p, { claudeProject: null });
+    expect("claudeProject" in p).toBe(false);
+  });
+
   it("Dull's own project keeps this PC's folder only", () => {
     const self = db.projects.find((x) => x.path.toLowerCase() === SELF_ROOT.toLowerCase()) ?? project({ path: SELF_ROOT });
     expect(() => updateProject(self, { machinePaths: { m_mac: "/Users/me/Projects/Dull" } })).toThrow(/Dull itself/);
@@ -123,5 +152,31 @@ describe("updateProject", () => {
     expect(() => updateProject(remote, { autoPull: { every: "daily" } })).toThrow(/folder on this computer/);
     expect(updateProject(remote, { autoPull: { every: "never" } }).autoPull).toEqual({ every: "never" });
     expect(updateProject(p, { path: dir() }).autoPull).toEqual({ every: "12h" });
+  });
+});
+
+describe("coordinatorClaudeLink (a coordinator's set_claude_project, d-0197)", () => {
+  const uuid = "0b5e7c1a-2d3f-4a6b-8c9d-0e1f2a3b4c5d";
+  const own = { id: "p_own", name: "Own" }, other = { id: "p_other", name: "Other" };
+
+  it("links any project to a Project the owner gave in this task's thread (its link or bare id, any case)", () => {
+    const said = ["Hi", `Please link it: https://claude.ai/project/${uuid.toUpperCase()}`];
+    expect(coordinatorClaudeLink(own, own.id, `https://claude.ai/project/${uuid}`, said)).toEqual({ uuid });
+    expect(coordinatorClaudeLink(other, own.id, uuid, said)).toEqual({ uuid });
+    expect(coordinatorClaudeLink(other, null, ` ${uuid} `, [`id ${uuid}`])).toEqual({ uuid });
+  });
+
+  it("refuses a Project the owner didn't give here, and anything that isn't a Project link", () => {
+    const elsewhere = "1a2b3c4d-0000-4a6b-8c9d-0e1f2a3b4c5d";
+    expect(coordinatorClaudeLink(own, own.id, uuid, [])).toEqual({ refused: expect.stringContaining("this task's thread") });
+    expect(coordinatorClaudeLink(own, own.id, uuid, [`https://claude.ai/project/${elsewhere}`])).toEqual({ refused: expect.stringContaining("this task's thread") });
+    expect(coordinatorClaudeLink(own, own.id, "https://claude.ai/chat/abc", ["https://claude.ai/chat/abc"])).toEqual({ refused: expect.stringContaining("Not a claude.ai Project link") });
+  });
+
+  it("clears only the task's own project's link", () => {
+    expect(coordinatorClaudeLink(own, own.id, "", [])).toEqual({ uuid: null });
+    expect(coordinatorClaudeLink(own, own.id, "  ", [])).toEqual({ uuid: null });
+    expect(coordinatorClaudeLink(other, own.id, "", [])).toEqual({ refused: expect.stringContaining("Other's in Edit project") });
+    expect(coordinatorClaudeLink(other, null, "", [])).toEqual({ refused: expect.stringContaining("Edit project") });
   });
 });

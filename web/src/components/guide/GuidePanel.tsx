@@ -12,6 +12,7 @@ import {
   Server,
   ShieldCheck,
   Smartphone,
+  UserRound,
   type LucideIcon,
 } from "lucide-react";
 import { useRef, type MouseEvent } from "react";
@@ -33,6 +34,7 @@ const GUIDE_ICON = {
   "secrets-folder": FolderLock,
   notifications: Bell,
   integrations: Plug,
+  "claude-accounts": UserRound,
   security: ShieldCheck,
 } as const satisfies Record<GuideId, LucideIcon>;
 

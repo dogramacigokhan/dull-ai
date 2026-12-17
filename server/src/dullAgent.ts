@@ -10,16 +10,16 @@ import type { AgentInfo, Attachment, DullRespondBody, EffortLevel, Project, Pull
 import { defaultMachine, folderMachines, folderOn, taskMachine } from "../../shared/folders.ts";
 import { LOCAL_MACHINE } from "../../shared/runner.ts";
 import { baseEnv } from "./claudeLogin.ts";
-import { findProject } from "../../shared/projects.ts";
+import { claudeProjectUrl, findProject } from "../../shared/projects.ts";
 import { findTask, taskRef } from "../../shared/taskRef.ts";
 import { listMachines, machineName } from "./machines.ts";
 import { db, DATA_DIR, saveTask, draftTask, recordLoginRateLimit, onTaskSaved, addEvent, agentGuard, PULL_EVERY, taskIdOf } from "./store.ts";
-import { inputQueue, pumpQueue, removeTask, stop as stopTask, restartCalledOff, start as startTask } from "./agent.ts";
+import { inputQueue, pumpQueue, releaseFromRestart, removeTask, stop as stopTask, restartCalledOff, start as startTask } from "./agent.ts";
 import { dullTools } from "./extensions.ts";
 import {
-  busyForRestart, clearRestartRequests, pulledRestart, pullInProgress, restart, restarting, restartRequests, restartStatusText, waitForCheckout, wakeForRestart,
+  busyForRestart, clearRestartRequests, pulledRestart, pullInProgress, restarting, restartRequests, restartStatusText, waitForCheckout, wakeForRestart,
 } from "./restart.ts";
-import { pullNow, startPassOpen, takeStartPass } from "./autoPull.ts";
+import { pullNow, restartServer, startPassOpen, takeStartPass, type PullNowHooks, type RestartServer } from "./autoPull.ts";
 import { repoWorker, workerLabel } from "./projectPull.ts";
 import { agentTools, AGENTS_RULE, registerDeliverer, sendAgentMessage, TASK_REF_RULE } from "./agentMessages.ts";
 import { getAgent, putAgent, coordinatorId, nowText, setContext, onAgentSaved } from "./agents.ts";
@@ -204,7 +204,7 @@ export function systemPrompt(): string {
     "on the owner's projects (a coordinator per task, with sub-agents), following reusable, versioned routines.",
     "You see the app only through your tools (mcp__dull__*): list_tasks, get_task, list_routines, get_routine, save_routine, " +
     "list_tools, get_tool, set_tool_tags, add_tool (register a missing CLI or note), delete_tool, update_tool and decline_tool_change " +
-    "(only with the owner's OK, see Tools), list_projects, create_project (add a project, like Add project in the app), set_project_folder (a project's folder on one computer), set_project_pull (how often a project's repo is pulled), set_project_check (a project's machine check, run on the computer a task migrates to), update_runner (a paired machine's runner updates itself from this server; now: true only when the owner asks), create_task (a draft with the routine you pick; start: true starts it at once), delete_draft + update_task (delete, or change the title or description of, a task that never started) and move_to_draft (a queued task back to a draft), see Tasks, set_task_routine (a draft's or a queued task's routine), clear_routine (a draft's routine: Auto, its coordinator picks one at start), list_agents + message_agent (message a task's coordinator; " +
+    "(only with the owner's OK, see Tools), list_projects, create_project (add a project, like Add project in the app), set_project_folder (a project's folder on one computer), set_project_pull (how often a project's repo is pulled), set_project_check (a project's machine check, run on the computer a task migrates to), set_claude_project (link a project to one of the owner's claude.ai Projects: its tasks read that Project's instructions, docs and files), update_runner (a paired machine's runner updates itself from this server; now: true only when the owner asks), create_task (a draft with the routine you pick; start: true starts it at once), delete_draft + update_task (delete, or change the title or description of, a task that never started) and move_to_draft (a queued task back to a draft), see Tasks, set_task_routine (a draft's or a queued task's routine), clear_routine (a draft's routine: Auto, its coordinator picks one at start), list_agents + message_agent (message a task's coordinator; " +
     "it wakes if asleep and replies to you with message_agent), start_build (run a build routine: scripts only, no agent), " +
     "list_schedules, save_schedule, delete_schedule and run_schedule (scheduled jobs), " +
     folding.map((i) => `${i.prefix}_draft + save_${i.prefix}_draft (fold coordinators' ${i.name} reports into the owner's ` +
@@ -265,10 +265,11 @@ const pullNote = (p: Project) => {
   const every = isSelfProject(p) ? db.settings.autoPull.every : p.autoPull?.every ?? "never";
   return every === "never" ? "" : ` · pulls ${PULLS[every]}`;
 };
-/** One project per line in list_projects (and set_project_folder's / set_project_pull's / set_project_check's answer). */
+/** One project per line in list_projects (and the answer of set_project_folder, _pull, _check and set_claude_project). */
 const projectLine = (p: Project) =>
   `${p.name} (${p.id}) · ${p.kind} · ${folderList(p)}${p.exclusive ? " · exclusive" : ""}${pullNote(p)}` +
   `${p.machineCheck ? ` · machine check: ${clip(oneLine(p.machineCheck), 120)}` : ""}` +
+  `${p.claudeProject ? ` · Claude Project: ${claudeProjectUrl(p.claudeProject)}` : ""}` +
   `${p.description ? ` · ${clip(oneLine(p.description), 120)}` : ""}`;
 /** A computer the agent names: a machine id or name, this computer (LOCAL_NAME / "local") included; case-insensitive. */
 const findComputer = (s: string) => listMachines().find((m) => [m.id, m.name].some((x) => x.toLowerCase() === s.trim().toLowerCase()));
@@ -318,7 +319,8 @@ function appServer() {
       ...toolChangeTools(),
       ...taskChangeTools(),
       ...dullTools().tools,
-      tool("list_projects", "Projects: id, name, kind, its folder on each computer (a task runs on one of them), exclusive (one agent at a time per computer).", {},
+      tool("list_projects", "Projects: id, name, kind, its folder on each computer (a task runs on one of them), exclusive (one agent at a time per computer), " +
+        "pull interval, machine check, linked claude.ai Project.", {},
         async () => reply(db.projects.map((p) => `- ${projectLine(p)}`).join("\n") || "(none)")),
       tool("create_project", `Add a project when the owner asks, with the same rules as Add project in the app: its folder on ${LOCAL_NAME_LOWER} must ` +
         "exist and belong to no other project. Defaults: name = the folder's name, kind = a guess from the folder's files, exclusive = " +
@@ -403,6 +405,21 @@ function appServer() {
             }
             updateProject(project, { machineCheck: command ?? "" });
           } catch (e: any) { return failed(message(e)); }
+          return reply(`Saved. ${projectLine(project)}`);
+        }),
+      tool("set_claude_project", "Link a project to one of the owner's claude.ai Projects, or clear the link, when the owner asks. Its tasks' " +
+        "sessions then read that Project's instructions, docs and files (Claude Code's Projects tool; saves and deletes there " +
+        "ask the owner). list_projects shows the link. Refused without the owner's message in this chat.",
+        {
+          project: z.string().describe("A project id or name (list_projects)"),
+          link: z.string().describe('The claude.ai Project\'s link (https://claude.ai/project/<id>) or its id; "" clears it'),
+        },
+        async (a) => {
+          let project: Project | null;
+          try { project = findProject(db.projects, a.project); } catch (e: any) { return failed(e.message); }
+          if (!project) return failed(`No project "${a.project}". Use list_projects.`);
+          if (!ownerOk()) return failed(OWNER_ONLY);
+          try { updateProject(project, { claudeProject: a.link }); } catch (e: any) { return failed(e.message); }
           return reply(`Saved. ${projectLine(project)}`);
         }),
       tool("create_task", "Create a draft task with the routine you pick for it (routineId, required on Dull's own project), as if the " +
@@ -636,11 +653,18 @@ const taskChangeTools = () => [
     }),
 ];
 
-/** restart_server: preflight + restart (restart.ts). A failure clears the pending requests, so new tasks may start again. */
+/**
+ * restart_server: autoPull.ts restartServer (a worktree task's merged commit pulled into the checkout first, then preflight
+ * + restart). A failure clears the pending requests, so new tasks may start again.
+ */
 const restartTool = () =>
   tool("restart_server",
     "Restart the Dull server so committed server changes go live (coordinators ask with request_restart; you decide when). " +
-    "It type-checks and test-boots the new code first: on a failure the server keeps running, the pending requests are " +
+    "A request for a worktree task's merged change (marked \"merged\" in the request list) first fast-forwards the server's " +
+    "checkout to origin/main, installing and building what changed; when the checkout can't take main (uncommitted changes, " +
+    "a task working there on another branch, or the owner turned pulling updates off: then nothing is fetched), those " +
+    "requests are dropped (their tasks wait for the restart that brings main in) and the others still restart. It " +
+    "type-checks and test-boots the new code first: on a failure the server keeps running, the pending requests are " +
     "cleared, tasks paused for it carry on, and you get the errors. Otherwise the server restarts ~5 seconds later: every " +
     "running task is interrupted and resumed automatically, every requesting task is woken to verify its change, tasks " +
     "paused for the restart carry on, and this session stops.",
@@ -651,14 +675,27 @@ const restartTool = () =>
       if (restarting()) return failed("A restart is already under way.");
       if (pullInProgress()) return failed("Auto-pull is pulling; it restarts the server itself when done, and the pending requests ride along.");
       const asked = restartRequests().map((r) => r.taskId);
+      let r: RestartServer;
       try {
-        await restart(oneLine(reason) || "server changes", 5000);
+        r = await restartServer(oneLine(reason) || "server changes", pullHooks());
       } catch (e: any) {
-        const why = String(e?.message ?? e);
+        const why = message(e);
         return failed(why + restartFailed(why, asked));
       }
+      if (!r.ok && r.failed) return failed(r.detail + restartFailed(r.why, asked));
+      if (!r.ok) { // only pull requests, none could come in: nothing to restart for
+        restartCalledOff(clip(oneLine(r.why), 200), asked); // tasks paused for it carry on (a liveWait keeps waiting)
+        pumpQueue(); // starts held for the restart go ahead
+        addThreadEntry(DULL_AGENT, { kind: "system", text: `Not restarted: ${clip(oneLine(r.why), 300)}` });
+        return failed(r.detail);
+      }
+      releaseFromRestart(r.dropped);
+      if (r.restart === "pending") {
+        addThreadEntry(DULL_AGENT, { kind: "system", text: clip(oneLine(r.detail), 300) });
+        return reply(`${r.detail} Then call restart_server, unless the owner told you to wait.`);
+      }
       addThreadEntry(DULL_AGENT, { kind: "system", text: "Restarting the server in a few seconds" });
-      return reply(`Preflight passed. ${RESTARTING}`);
+      return reply(`${r.detail} ${RESTARTING}`);
     });
 
 const RESTARTING = "The server restarts in about 5 seconds and this session stops; once the new server answers on its port, the " +
@@ -684,6 +721,11 @@ const busyIn = (root: string) => {
   return t ? workerLabel(t) : null;
 };
 
+/** pullNow's hooks (pull_and_restart, and restart_server when it pulls a merged worktree change). */
+const pullHooks = (): PullNowHooks => ({
+  wake: wakeDullAgent, note: (text: string) => { addThreadEntry(DULL_AGENT, { kind: "system", text }); }, pumpQueue, busyIn,
+});
+
 /** pull_and_restart: autoPull.ts pullNow on the server's own checkout. */
 const pullTool = () =>
   tool("pull_and_restart",
@@ -697,12 +739,11 @@ const pullTool = () =>
       reason: z.string().optional().describe('One short line: why, e.g. "the owner asked for the latest main"'),
     },
     async ({ branch, reason }) => {
-      const hooks = { wake: wakeDullAgent, note: (text: string) => { addThreadEntry(DULL_AGENT, { kind: "system", text }); }, pumpQueue, busyIn };
       const still = await waitForCheckout();
       if (still) return failed(`Not pulled: ${still}`);
       let r: Awaited<ReturnType<typeof pullNow>>;
       try {
-        r = await pullNow(branch?.trim() || "main", hooks, { reason });
+        r = await pullNow(branch?.trim() || "main", pullHooks(), { reason });
       } catch (e: any) {
         return failed(`The pull failed: ${message(e)}`);
       }
