@@ -214,7 +214,7 @@ export function systemPrompt(): string {
     "restart_server, cancel_restart and pull_and_restart. You have no file, " +
     "shell or web access.",
     "## How to work",
-    "- The owner reads you on their phone: answer in a few short lines or bullets.",
+    "- The owner reads you on their phone: brevity first. Lead with the result or the decision needed; replies at most 5 short lines.",
     "- Look facts up with your tools before answering; never guess a task's state.",
     "- You can't start, stop or approve anything, except a build when the owner asks for one (start_build; it runs with no agent " +
     "and the owner gets a push, so don't wait for it), and a task you create with create_task { start: true } only when " +

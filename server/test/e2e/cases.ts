@@ -1029,7 +1029,7 @@ c("services: service_start asks like Bash in default and auto mode (a card with 
   }
 });
 
-c("push_branches: in auto mode on a non-Dull project its handler asks (a card); allow pushes the branch to the bare origin, deny pushes nothing", async () => {
+c("push_branches: in auto mode on a non-Dull project it pushes with no card (d-0095); main is refused, nothing pushed", async () => {
   const clone = gitClone("push", ["CLAUDE.md"]);
   const origin = path.join(path.dirname(clone), "origin.git");
   git(clone, "switch", "-c", "feature/a");
@@ -1039,10 +1039,11 @@ c("push_branches: in auto mode on a non-Dull project its handler asks (a card); 
   git(clone, "switch", "main");
   const sha = git(clone, "rev-parse", "feature/a");
   const onOrigin = () => git(origin, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads");
+  const mainBefore = git(origin, "rev-parse", "refs/heads/main");
   const p = await api<Project>("POST", "/api/projects", { path: clone, name: "Push fixture", kind: "web", exclusive: false });
   const description = [
     callTool("mcp__dull__push_branches", { pairs: [{ local: "feature/a", remote: "pr/a" }] }),
-    callTool("mcp__dull__push_branches", { pairs: [{ local: "feature/a", remote: "pr/denied" }] }),
+    callTool("mcp__dull__push_branches", { pairs: [{ local: "feature/a", remote: "main" }] }),
     reply("PUSH-DONE"),
   ].join("\n");
   const t = await api<Task>("POST", "/api/tasks", { title: "Push", projectId: p.id, description });
@@ -1050,33 +1051,20 @@ c("push_branches: in auto mode on a non-Dull project its handler asks (a card); 
   const m = mark();
   await api("POST", `/api/tasks/${t.id}/start`);
   try {
-    const w = await waitFor(t.id, (x) => x.pending.length > 0 || ended(x), "the push card");
-    const first = w.pending[0];
-    assert(w.permissionMode === "auto" && first?.kind === "approval" && first.toolName === "mcp__dull__push_branches",
-      `no push card in auto mode: status ${w.status}, mode ${w.permissionMode}, pending ${JSON.stringify(w.pending)}`);
-    assert(first.title === "Claude wants to push branches" && first.summary.includes("feature/a → pr/a"), `card: "${first.title}" / "${first.summary}"`);
-    assert(!onOrigin().includes("pr/a"), `pushed before the answer: ${onOrigin()}`);
-    await api("POST", `/api/tasks/${t.id}/respond`, { requestId: first.id, decision: "allow" });
-
-    const w2 = await waitFor(t.id, (x) => ended(x) || x.pending.some((q) => q.id !== first.id), "the second push card");
-    const second = w2.pending[0];
-    assert(second?.toolName === "mcp__dull__push_branches" && second.summary.includes("feature/a → pr/denied"), `second card: ${JSON.stringify(w2.pending)}`);
-    await api("POST", `/api/tasks/${t.id}/respond`, { requestId: second.id, decision: "deny", message: "not now" });
-    const d = await waitFor(t.id, ended, "the push task's end");
-
+    const d = await waitFor(t.id, (x) => x.pending.length > 0 || ended(x), "the push task's end");
+    assert(!d.pending.length, `a card in auto mode: ${JSON.stringify(d.pending)}`);
     const refs = onOrigin();
     const reqs = since(m);
-    const pushed = askedWith(reqs, "Pushed 1, already up to date 0, skipped 0, failed 0");
-    const declined = askedWith(reqs, "Not approved: nothing was pushed. The user declined this in Dull: not now");
     const ev = await events(t.id);
     const asks = ev.filter((e) => e.event.kind === "request").length;
     const rows = sys(ev, "Pushed to").map(rowText);
-    assert(refs.includes(`refs/heads/pr/a ${sha}`) && !refs.includes("pr/denied"), `origin refs: ${refs}`);
-    assert(pushed.length > 0 && askedWith(reqs, `feature/a → pr/a: pushed, new branch at ${sha.slice(0, 7)}`).length > 0, "the allowed call's result didn't say pushed");
-    assert(declined.length > 0, "the denied call's result didn't say not approved");
-    assert(asks === 2 && rows.length === 1 && rows[0].includes("feature/a → pr/a"), `asks ${asks}, rows ${rows.join(" | ")}`);
+    assert(refs.includes(`refs/heads/pr/a ${sha}`) && git(origin, "rev-parse", "refs/heads/main") === mainBefore, `origin refs: ${refs}`);
+    assert(askedWith(reqs, "Pushed 1, already up to date 0, skipped 0, failed 0").length > 0 &&
+      askedWith(reqs, `feature/a → pr/a: pushed, new branch at ${sha.slice(0, 7)}`).length > 0, "the first call's result didn't say pushed");
+    assert(askedWith(reqs, "Pushes to main or master go through PRs. Nothing was pushed.").length > 0, "the push to main wasn't refused");
+    assert(asks === 0 && rows.length === 1 && rows[0].includes("feature/a → pr/a"), `asks ${asks}, rows ${rows.join(" | ")}`);
     assert(finished(d) && d.lastText.includes("PUSH-DONE"), `end: ${d.status} "${d.lastText}" ${d.error}`);
-    return `auto mode: 2 cards ("${first.summary}" allowed, "${second.summary}" denied); origin ${refs.replace(/\n/g, ", ")}; row "${rows[0]}"`;
+    return `auto mode: no card; origin ${refs.replace(/\n/g, ", ")}; main refused; row "${rows[0]}"`;
   } finally {
     const x = await task(t.id).catch(() => null);
     if (x && !ended(x)) await api("POST", `/api/tasks/${t.id}/stop`, {}).catch(() => {});

@@ -1,7 +1,7 @@
 # Dull
 
 <p align="center">
-  <img src="docs/media/dull-teaser.webp" alt="Dull in 50 seconds: Claude Code, enhanced. Tasks follow routines, the right model does each job, all your projects and machines run at once, and you run it all from your phone." width="960">
+  <img src="docs/media/dull-trailer.webp" alt="Dull in 70 seconds: Claude Code runs inside Dull. Install it once, add your computers and Claude accounts, and one task moves across them from draft to report, switching accounts when one runs low. Routines replace ad-hoc prompts and cut token costs, briefs keep long tasks on track across sessions and machines, a guard keeps agents away from your keys, and you run it all from your phone." width="960">
 </p>
 
 **Hand work to Claude Code from your phone. Come back to it done.**

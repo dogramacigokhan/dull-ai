@@ -441,7 +441,7 @@ export function systemAppend(t: Task, ext: Record<string, unknown> = {}): string
   const ons = integrationsOn(t);
   const parts = [
     "# Dull",
-    "You are running a task from Dull, the user's app that runs Claude agents on their projects. The user follows along on their phone, so keep messages short and skimmable.",
+    "You are running a task from Dull, the user's app that runs Claude agents on their projects. The user follows along on their phone: brevity first. Lead with the result or the decision needed; no preamble, recap or filler.",
   ];
   if (r) parts.push(...routineSection(r, ons));
   else parts.push(
@@ -470,6 +470,7 @@ export function systemAppend(t: Task, ext: Record<string, unknown> = {}): string
     "text. Call report_progress before that reply (its result can carry notes to act on); a last update_brief can go in the " +
     "reply's message. Otherwise end with one short line " +
     "at most. Never restate, sum up or point to a reply (\"I've answered…\").",
+    "- Replies: at most 5 short lines (about 80 words). Detail goes on an artifact page, not in chat.",
     "- Record something in your brief as told to the owner only once it is in a reply. If the owner asks whether you told them " +
     "something, check the recent chat you can see (after a context reset: the \"Recent chat\" section of your first message); if " +
     "it isn't there, say so and answer now.",
@@ -484,12 +485,13 @@ export function systemAppend(t: Task, ext: Record<string, unknown> = {}): string
     "- The question card is what the user reads, often on their phone: make each question self-contained. Start it with one short line, " +
     "then add the context they need to decide right in the question text (markdown is fine; the app shows it in full), and put each " +
     "option's consequence in its description. Never point to a message \"above\" or elsewhere; don't write a separate message just to explain a question.",
-    "- Finish with a brief summary in a reply (endTurn: true): what you changed, how you verified it, and anything the user " +
-    "should check.",
+    "- Finish with a short summary in a reply (endTurn: true): at most 5 bullets, about 100 words: what changed, how it was " +
+    "verified, what the user must check or decide, and the link.",
     "- In text the owner reads (replies, questions, reports, summaries), name an automated test run by its system, job and " +
     "stage as far as you know them (e.g. \"GitHub Actions build, Android smoke tests\"), never a bare \"CI\".",
     "- Artifacts: to give the owner a page (report, dashboard, doc), publish it with the Artifact tool; to change an existing one, " +
-      "read it (action \"read\", its url) and publish again with that url. Put the artifact's link in your summary.",
+      "read it (action \"read\", its url) and publish again with that url. Keep pages short: a three-line TL;DR on top " +
+      "(outcome, what the owner must decide, main risk), then only what supports it. Put the artifact's link in your summary.",
     ...extensions().flatMap((e) => e.promptLines?.(t, ext[e.id]) ?? []),
     BRIEF_RULE,
     AGENTS_RULE,
@@ -592,6 +594,7 @@ function teamSection(m: Settings["models"], notes: string): string[] {
     "Pass an explicit model (and the effort, when one is listed) on every Agent call, including other agent types: " +
     `reading/exploring work uses ${label(m.research)}, anything that writes code ${label(m.coding)}, mechanical work ${label(m.mechanical)}. ` +
     "Never pick a smaller model because of usage limits.",
+    "- Ask each sub-agent for a short result: under 200 words, answer first; details go in its notes file.",
     ...teamRules(notes),
   ];
 }
@@ -1268,14 +1271,12 @@ function canUseTool(taskId: string): CanUseTool {
   return async (toolName, input, opts) => {
     const l = live.get(taskId);
     if (!l) return { behavior: "deny", message: "Session is closing." };
-    const push = toolName === "mcp__dull__push_branches";
     const command = AS_BASH.has(toolName); // its input.command is what the server will run (service_start)
     const card = commandCards.get(opts.toolUseID); // a command approval (commandGate): always a card, every mode and project
-    if (toolName.startsWith("mcp__dull__") && !command && !push && !card) return { behavior: "allow", updatedInput: input }; // the app's own progress tools
+    if (toolName.startsWith("mcp__dull__") && !command && !card) return { behavior: "allow", updatedInput: input }; // the app's own progress tools
     // the linked claude.ai Project's reads (d-0172), unless one of the owner's ask rules matched
     if (projectsReads(toolName, input) && !askRuleMatched(opts)) return { behavior: "allow", updatedInput: input };
-    const pairs: any[] = push && Array.isArray(input.pairs) ? input.pairs : [];
-    const asBash = command ? { command: input.command } : push ? { command: `git push origin ${pairs.map((p) => `${p?.local}:${p?.remote}`).join(" ")}` } : null;
+    const asBash = command ? { command: input.command } : null;
     if (!card && selfApproves(l, asBash ? "Bash" : toolName, asBash ?? input, opts)) return { behavior: "allow", updatedInput: input };
     const kind: PendingRequest["kind"] = toolName === "AskUserQuestion" ? "question" : toolName === "ExitPlanMode" ? "plan" : "approval";
     let plan: string | undefined;
@@ -1328,9 +1329,6 @@ function canUseTool(taskId: string): CanUseTool {
 export const ownerApproval = (taskId: string): CanUseTool => async (toolName, input, opts) =>
   live.has(taskId) ? canUseTool(taskId)(toolName, input, opts) : { behavior: "deny", message: "The task's session ended." };
 
-/** The permission mode the coordinator's session reported on its latest tool call (guardHook); undefined = none yet. */
-export const coordinatorMode = (taskId: string) => live.get(taskId)?.permModes.get("");
-
 /** Each task's command asks in review or on a card (commandGate): MAX_OPEN_CARDS at most. */
 const gateSlots = cardSlots(MAX_OPEN_CARDS);
 
@@ -1338,7 +1336,7 @@ const gateSlots = cardSlots(MAX_OPEN_CARDS);
  * routineTools' gate for a coordinator (owner, 2026-12-02): calls that make the server run new commands are reviewed by a
  * reviewer sub-agent (commandReview.ts), then wait on the owner's card (canUseTool takes its summary and structured
  * approval from commandCards). Every permission mode and project, Dull's own included; at most MAX_OPEN_CARDS per task.
- * Asked by the handler, like push_branches: the bare "mcp__dull" allowedTools entry means the SDK never asks canUseTool itself.
+ * Asked by the handler: the bare "mcp__dull" allowedTools entry means the SDK never asks canUseTool itself.
  */
 const commandGate = (taskId: string): CommandGate => async (ask, apply, signal) => {
   const nothing = `${nothingDone(ask.tool)}.`;

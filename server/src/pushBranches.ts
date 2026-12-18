@@ -1,17 +1,18 @@
 // The coordinator's push_branches tool (d-0071): push local branches to their branches on origin, fast-forward only and
 // never forced, each pair reported as pushed, up to date, skipped or failed. A rerun re-checks origin and pushes only what
 // is missing, so a call cut by a server restart is safe to repeat. On the server's computer only; sub-agents can't call
-// it, and its handler asks for the approval a git push would (agent.ts ownerApproval), so auto mode can't skip the card.
+// it. No approval card (owner, 2026-12-18; d-0095): fast-forward pushes to PR branches are pre-approved; main and master
+// are refused (pairsError).
 import { spawn } from "node:child_process";
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { taskMachine } from "../../shared/folders.ts";
 import { LOCAL_MACHINE } from "../../shared/runner.ts";
-import { addCoordinatorTools, coordinatorMode, ownerApproval, workFolder } from "./agent.ts";
+import { addCoordinatorTools, workFolder } from "./agent.ts";
 import { githubRepo } from "./prs.ts";
 import { killTree } from "./restart.ts";
 import { addEvent, db } from "./store.ts";
-import { newId, validBranch } from "./util.ts";
+import { validBranch } from "./util.ts";
 
 const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 const failed = (text: string) => ({ ...reply(text), isError: true });
@@ -261,14 +262,14 @@ export function pushTools(taskId: string) {
       "Push local branches to their branches on origin (e.g. a fixed PR stack), fast-forward only and never forced. Reports " +
       "each pair as pushed, already up to date, skipped (why) or failed (why). Rerun it with the same pairs after an " +
       "interruption (e.g. a server restart): it re-checks origin and pushes only what is missing. Never to main or master. " +
-      "Call it only when you have the go to push; it asks for the same approval a git push would. Only on the Dull server's computer.",
+      "No approval card: fast-forward pushes to PR branches are pre-approved. Only on the Dull server's computer.",
       {
         pairs: z.array(z.object({
           local: z.string().describe("A local branch name"),
           remote: z.string().describe("Its branch on origin (the PR's head branch), without origin/"),
         })).describe(`1 to ${MAX_PAIRS} pairs, each remote branch once`),
       },
-      async (a, extra) => {
+      async (a) => {
         const t = db.tasks.find((x) => x.id === taskId);
         if (!t) return failed("This task is gone. Nothing was pushed.");
         if (taskMachine(t) !== LOCAL_MACHINE)
@@ -280,12 +281,6 @@ export function pushTools(taskId: string) {
         try { cwd = workFolder(t); } catch (e: any) { return failed(`${e?.message ?? e} Nothing was pushed.`); }
         const folder = await originUrl(cwd);
         if ("error" in folder) return failed(`${folder.error} Nothing was pushed.`);
-        if (coordinatorMode(taskId) !== "bypassPermissions") {
-          const signal = (extra as { signal?: AbortSignal } | undefined)?.signal ?? new AbortController().signal;
-          const asked = await ownerApproval(taskId)("mcp__dull__push_branches", { pairs },
-            { signal, toolUseID: newId("toolu"), requestId: newId("rq"), title: "Claude wants to push branches" });
-          if (asked?.behavior !== "allow") return failed(`Not approved: nothing was pushed. ${asked?.message ?? ""}`.trim());
-        }
         const out = await pushBranches(cwd, pairs, folder.url);
         const row = pushedEvent(out);
         if (row) addEvent(taskId, { kind: "system", ...row });
